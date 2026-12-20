@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -10,13 +11,24 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
+from lineboot.core.iso_inspector import GPT_TYPE_ESP
 from lineboot.core.models import DiskInfo, LocalVolumeInfo, PartitionInfo
 from lineboot.core.platform.base import (
     DiskBackend,
     DiskOperationError,
     assert_safe_target_disk,
 )
-from lineboot.core.ventoy_native import install_ventoy_gpt_native
+from lineboot.core.ventoy_native import (
+    ALIGN_1MIB_SECTORS,
+    GPT_ENTRY_COUNT,
+    GPT_RESERVED_SECTORS,
+    SECTOR_SIZE,
+    VTOYEFI_SECTORS,
+    GptPartitionSpec,
+    install_ventoy_gpt_native,
+    read_gpt_layout,
+    write_gpt_layout,
+)
 from lineboot.core.ventoy_provider import VentoyBundle
 
 _CRITICAL_MOUNTS = frozenset({"/", "/boot", "/boot/efi", "/efi", "/home", "/usr", "/var"})
@@ -212,6 +224,29 @@ def _part_device_path(disk_path: str, part_index: int) -> str:
     return f"{disk_path}{part_index}"
 
 
+def parse_ntfsresize_min_bytes(stdout: str) -> Optional[int]:
+    """Parse 'You might resize at <N> bytes' from `ntfsresize --info` output."""
+    m = re.search(r"You might resize at\s+(\d+)\s+bytes", stdout or "")
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _align_up_1mib_bytes(n: int) -> int:
+    mib = 1024 * 1024
+    if n <= 0:
+        return 0
+    return ((n + mib - 1) // mib) * mib
+
+
+def _is_vtoyefi_part(part: PartitionInfo) -> bool:
+    return (
+        part.label.upper() == "VTOYEFI"
+        or part.name.upper() == "VTOYEFI"
+        or (part.size_bytes == VTOYEFI_SECTORS * SECTOR_SIZE and part.type_guid.upper() == GPT_TYPE_ESP.upper())
+    )
+
+
 class LinuxDiskBackend(DiskBackend):
     """Cross-arch Linux backend (x86_64, aarch64, loongarch64, mips64el)."""
 
@@ -294,10 +329,10 @@ class LinuxDiskBackend(DiskBackend):
                 subprocess.run(["partprobe", disk.device_path], capture_output=True)
                 subprocess.run(["udevadm", "settle"], capture_output=True)
                 p1_dev = _part_device_path(disk.device_path, 1)
-                if shutil.which("mkfs.exfat"):
+                if shutil.which("mkfs.ntfs"):
+                    _run_cmd(["mkfs.ntfs", "-Q", "-c", "4096", "-L", "Ventoy", p1_dev])
+                elif shutil.which("mkfs.exfat"):
                     _run_cmd(["mkfs.exfat", "-L", "Ventoy", p1_dev])
-                elif shutil.which("mkfs.ntfs"):
-                    _run_cmd(["mkfs.ntfs", "-Q", "-L", "Ventoy", p1_dev])
                 else:
                     _run_cmd(["mkfs.vfat", "-F", "32", "-n", "VENTOY", p1_dev])
 
@@ -329,6 +364,11 @@ class LinuxDiskBackend(DiskBackend):
             if proc.returncode != 0:
                 raise DiskOperationError(f"Ventoy2Disk.sh 失败: {proc.stderr.strip() or proc.stdout.strip()}")
             subprocess.run(["udevadm", "settle"], capture_output=True)
+            if shutil.which("mkfs.ntfs"):
+                p1_dev = _part_device_path(disk.device_path, 1)
+                subprocess.run(["umount", p1_dev], capture_output=True)
+                _run_cmd(["mkfs.ntfs", "-Q", "-c", "4096", "-L", "Ventoy", p1_dev])
+                subprocess.run(["udevadm", "settle"], capture_output=True)
         if progress_cb:
             progress_cb(1.0, "Ventoy GPT 安装完成")
 
@@ -363,10 +403,57 @@ class LinuxDiskBackend(DiskBackend):
             self.unmount_partition(disk_id, 2, mp)
 
     def create_gpt_partition(
-        self, disk_id: str, size_bytes: int, type_guid: str, name: str
+        self,
+        disk_id: str,
+        size_bytes: int,
+        type_guid: str,
+        name: str,
+        start_lba: Optional[int] = None,
     ) -> PartitionInfo:
         disk = self.get_disk_info(disk_id)
         assert_safe_target_disk(disk)
+        if start_lba is not None:
+            total_sectors = disk.size_bytes // SECTOR_SIZE
+            align_bytes = ALIGN_1MIB_SECTORS * SECTOR_SIZE
+            aligned_size = max(align_bytes, ((size_bytes + align_bytes - 1) // align_bytes) * align_bytes)
+            sectors = aligned_size // SECTOR_SIZE
+            if start_lba % ALIGN_1MIB_SECTORS != 0:
+                raise DiskOperationError(f"分区起始扇区未按 1 MiB 对齐: {start_lba}")
+            end_lba = start_lba + sectors - 1
+            with open(disk.device_path, "r+b") as fp:
+                layout = read_gpt_layout(fp, total_sectors)
+                if start_lba < layout.first_usable_lba or end_lba > layout.last_usable_lba:
+                    raise DiskOperationError(f"分区超出可用 GPT 范围，无法创建 {name}")
+                for existing in layout.slots.values():
+                    if not (end_lba < existing.start_lba or start_lba > existing.end_lba):
+                        raise DiskOperationError(f"目标区间与已有分区 {existing.name} 重叠，无法创建 {name}")
+                slot_idx = 3
+                while slot_idx in layout.slots:
+                    slot_idx += 1
+                if slot_idx > GPT_ENTRY_COUNT:
+                    raise DiskOperationError("GPT 分区表槽位已满（最多 128 个）")
+                layout.slots[slot_idx] = GptPartitionSpec(
+                    name=name[:36],
+                    type_guid=type_guid.upper(),
+                    start_lba=start_lba,
+                    end_lba=end_lba,
+                    attributes=0,
+                )
+                write_gpt_layout(fp, total_sectors, layout)
+            subprocess.run(["partprobe", disk.device_path], capture_output=True)
+            subprocess.run(["udevadm", "settle"], capture_output=True)
+            return PartitionInfo(
+                index=slot_idx,
+                start_lba=start_lba,
+                sector_count=sectors,
+                size_bytes=sectors * SECTOR_SIZE,
+                type_guid=type_guid.upper(),
+                name=name[:36],
+                fs_type="RAW",
+                label="",
+                mountpoint=None,
+            )
+
         next_idx = max([p.index for p in disk.partitions], default=0) + 1
         last_end_bytes = max([(p.start_lba + p.sector_count) * 512 for p in disk.partitions], default=1048576)
         start_mib = (last_end_bytes + 1048576 - 1) // 1048576
@@ -392,6 +479,199 @@ class LinuxDiskBackend(DiskBackend):
             label="",
             mountpoint=None,
         )
+
+    def delete_gpt_partition(self, disk_id: str, part_index: int) -> None:
+        if part_index < 3:
+            raise DiskOperationError(f"拒绝删除受保护的 Ventoy 核心分区 {part_index}")
+        disk = self.get_disk_info(disk_id)
+        assert_safe_target_disk(disk)
+        part = next((p for p in disk.partitions if p.index == part_index), None)
+        if part is not None and part.mountpoint:
+            subprocess.run(["umount", part.mountpoint], capture_output=True)
+        total_sectors = disk.size_bytes // SECTOR_SIZE
+        with open(disk.device_path, "r+b") as fp:
+            layout = read_gpt_layout(fp, total_sectors)
+            if part_index not in layout.slots:
+                raise DiskOperationError(f"未找到 GPT 分区槽位 {part_index}")
+            del layout.slots[part_index]
+            write_gpt_layout(fp, total_sectors, layout)
+        subprocess.run(["partprobe", disk.device_path], capture_output=True)
+        subprocess.run(["udevadm", "settle"], capture_output=True)
+
+    def get_partition_shrink_min_bytes(self, disk_id: str, part_index: int) -> int:
+        disk = self.get_disk_info(disk_id)
+        part = next((p for p in disk.partitions if p.index == part_index), None)
+        if part is None:
+            raise DiskOperationError(f"未找到分区 {part_index}")
+        if part.fs_type.lower() != "ntfs":
+            raise DiskOperationError(f"仅支持无损压缩 NTFS 分区（当前为 {part.fs_type or '未知'}）")
+        if part.mountpoint:
+            used = shutil.disk_usage(part.mountpoint).used
+            est_min = _align_up_1mib_bytes(int(used * 1.08) + 128 * 1024 * 1024)
+            return min(part.size_bytes, est_min)
+        if not shutil.which("ntfsresize"):
+            raise DiskOperationError("系统缺少 ntfsresize，请安装 ntfs-3g")
+        pdev = _part_device_path(disk.device_path, part_index)
+        out = _run_cmd(["ntfsresize", "--info", "--force", pdev], timeout=180)
+        parsed = parse_ntfsresize_min_bytes(out)
+        if parsed is None:
+            raise DiskOperationError("无法从 ntfsresize --info 输出解析最小可压缩容量")
+        return min(part.size_bytes, _align_up_1mib_bytes(parsed + 64 * 1024 * 1024))
+
+    def _relocate_vtoyefi_linux(
+        self,
+        disk: DiskInfo,
+        old_p2_start_lba: int,
+        old_p2_end_lba: int,
+        new_p2_start_lba: int,
+        vtoyefi_blob: bytes,
+    ) -> None:
+        total_sectors = disk.size_bytes // SECTOR_SIZE
+        p2_sectors = len(vtoyefi_blob) // SECTOR_SIZE
+        new_p2_end_lba = new_p2_start_lba + p2_sectors - 1
+        non_overlapping = (new_p2_end_lba < old_p2_start_lba) or (new_p2_start_lba > old_p2_end_lba)
+        with open(disk.device_path, "r+b") as fp:
+            layout = read_gpt_layout(fp, total_sectors)
+            if 1 not in layout.slots or 2 not in layout.slots:
+                raise DiskOperationError("GPT 分区表缺少 Ventoy 分区 1 或分区 2")
+            layout.slots[1].end_lba = new_p2_start_lba - 1
+            layout.slots[2].start_lba = new_p2_start_lba
+            layout.slots[2].end_lba = new_p2_end_lba
+            if non_overlapping:
+                fp.seek(new_p2_start_lba * SECTOR_SIZE)
+                fp.write(vtoyefi_blob)
+                fp.flush()
+                os.fsync(fp.fileno())
+                write_gpt_layout(fp, total_sectors, layout)
+                fp.seek(old_p2_start_lba * SECTOR_SIZE)
+                fp.write(b"\x00" * 65536)
+                fp.flush()
+                os.fsync(fp.fileno())
+            else:
+                write_gpt_layout(fp, total_sectors, layout)
+                fp.seek(new_p2_start_lba * SECTOR_SIZE)
+                fp.write(vtoyefi_blob)
+                fp.flush()
+                os.fsync(fp.fileno())
+
+    def shrink_ntfs_and_relocate_vtoyefi(
+        self, disk_id: str, shrink_bytes: int
+    ) -> Tuple[PartitionInfo, PartitionInfo]:
+        if not shutil.which("ntfsresize"):
+            raise DiskOperationError("系统缺少 ntfsresize，请安装 ntfs-3g")
+        disk = self.get_disk_info(disk_id)
+        assert_safe_target_disk(disk)
+        mib = 1024 * 1024
+        if shrink_bytes <= 0 or shrink_bytes % mib != 0:
+            raise DiskOperationError("压缩大小必须为正的 1 MiB 整数倍")
+        parts = {p.index: p for p in disk.partitions}
+        if 1 not in parts or 2 not in parts:
+            raise DiskOperationError("目标盘不是有效的 Ventoy GPT 启动盘")
+        p1, p2 = parts[1], parts[2]
+        if p1.fs_type.lower() != "ntfs":
+            raise DiskOperationError(f"仅支持无损压缩 NTFS 主区（当前为 {p1.fs_type or '未知'}）")
+        if not _is_vtoyefi_part(p2) or p2.start_lba != p1.start_lba + p1.sector_count:
+            raise DiskOperationError("VTOYEFI 与 Ventoy 主区不相邻，无法安全无损压缩")
+
+        new_p1_bytes = p1.size_bytes - shrink_bytes
+        if new_p1_bytes < 256 * mib:
+            raise DiskOperationError("压缩后主区容量不能小于 256 MiB")
+
+        self._unmount_all_partitions(disk)
+        p1_dev = _part_device_path(disk.device_path, 1)
+        p2_dev = _part_device_path(disk.device_path, 2)
+
+        info_out = _run_cmd(["ntfsresize", "--info", "--force", p1_dev], timeout=180)
+        actual_min = parse_ntfsresize_min_bytes(info_out)
+        if actual_min is None:
+            raise DiskOperationError("无法从 ntfsresize --info 解析最小容量")
+        if new_p1_bytes < actual_min + 16 * mib:
+            raise DiskOperationError(
+                f"压缩目标 {new_p1_bytes // mib} MiB 低于 NTFS 最小安全边界 {(actual_min + 16 * mib) // mib} MiB"
+            )
+
+        _run_cmd(["ntfsresize", "--no-action", "--force", "--size", str(new_p1_bytes), p1_dev], timeout=300)
+
+        with open(p2_dev, "rb") as fp2:
+            vtoyefi_blob = fp2.read(p2.size_bytes)
+        if len(vtoyefi_blob) != p2.size_bytes or vtoyefi_blob[510:512] != b"\x55\xAA":
+            raise DiskOperationError("读取 VTOYEFI 镜像校验失败，已中止压缩以保护引导区")
+
+        proc = subprocess.run(
+            ["ntfsresize", "--force", "--size", str(new_p1_bytes), p1_dev],
+            input="y\n",
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if proc.returncode != 0:
+            raise DiskOperationError(f"ntfsresize 压缩失败: {proc.stderr.strip() or proc.stdout.strip()}")
+
+        old_p2_start = p2.start_lba
+        old_p2_end = p2.start_lba + p2.sector_count - 1
+        new_p2_start = p1.start_lba + (new_p1_bytes // SECTOR_SIZE)
+        self._relocate_vtoyefi_linux(disk, old_p2_start, old_p2_end, new_p2_start, vtoyefi_blob)
+        subprocess.run(["partprobe", disk.device_path], capture_output=True)
+        subprocess.run(["udevadm", "settle"], capture_output=True)
+        _run_cmd(["ntfsresize", "--info", "--force", p1_dev], timeout=180)
+        updated = self.get_disk_info(disk_id)
+        up = {p.index: p for p in updated.partitions}
+        return up[1], up[2]
+
+    def expand_ntfs_and_relocate_vtoyefi(
+        self, disk_id: str, target_p2_end_lba: int
+    ) -> Tuple[PartitionInfo, PartitionInfo]:
+        if not shutil.which("ntfsresize"):
+            raise DiskOperationError("系统缺少 ntfsresize，请安装 ntfs-3g")
+        disk = self.get_disk_info(disk_id)
+        assert_safe_target_disk(disk)
+        parts = {p.index: p for p in disk.partitions}
+        if 1 not in parts or 2 not in parts:
+            raise DiskOperationError("目标盘不是有效的 Ventoy GPT 启动盘")
+        p1, p2 = parts[1], parts[2]
+        if p1.fs_type.lower() != "ntfs":
+            raise DiskOperationError(f"仅支持无损扩容 NTFS 主区（当前为 {p1.fs_type or '未知'}）")
+        old_p2_start = p2.start_lba
+        old_p2_end = p2.start_lba + p2.sector_count - 1
+        if not _is_vtoyefi_part(p2) or old_p2_start != p1.start_lba + p1.sector_count:
+            raise DiskOperationError("VTOYEFI 与 Ventoy 主区不相邻，无法安全扩容")
+        if target_p2_end_lba <= old_p2_end:
+            raise DiskOperationError("目标 VTOYEFI 结束位置必须大于当前位置")
+        total_sectors = disk.size_bytes // SECTOR_SIZE
+        usable_end = total_sectors - GPT_RESERVED_SECTORS - 1
+        new_p2_start = target_p2_end_lba - p2.sector_count + 1
+        if target_p2_end_lba > usable_end:
+            raise DiskOperationError("目标位置超出磁盘 GPT 可用末尾")
+        for other in disk.partitions:
+            if other.index >= 3:
+                o_end = other.start_lba + other.sector_count - 1
+                if not (target_p2_end_lba < other.start_lba or new_p2_start > o_end):
+                    raise DiskOperationError(f"扩容区间与分区 {other.name} 重叠")
+
+        self._unmount_all_partitions(disk)
+        p1_dev = _part_device_path(disk.device_path, 1)
+        p2_dev = _part_device_path(disk.device_path, 2)
+        with open(p2_dev, "rb") as fp2:
+            vtoyefi_blob = fp2.read(p2.size_bytes)
+        if len(vtoyefi_blob) != p2.size_bytes or vtoyefi_blob[510:512] != b"\x55\xAA":
+            raise DiskOperationError("读取 VTOYEFI 镜像校验失败，已中止扩容以保护引导区")
+
+        self._relocate_vtoyefi_linux(disk, old_p2_start, old_p2_end, new_p2_start, vtoyefi_blob)
+        subprocess.run(["partprobe", disk.device_path], capture_output=True)
+        subprocess.run(["udevadm", "settle"], capture_output=True)
+        proc = subprocess.run(
+            ["ntfsresize", "--force", p1_dev],
+            input="y\n",
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if proc.returncode != 0:
+            raise DiskOperationError(f"ntfsresize 扩容失败: {proc.stderr.strip() or proc.stdout.strip()}")
+        subprocess.run(["udevadm", "settle"], capture_output=True)
+        updated = self.get_disk_info(disk_id)
+        up = {p.index: p for p in updated.partitions}
+        return up[1], up[2]
 
     def set_gpt_partition_type(
         self, disk_id: str, part_index: int, type_guid: str, name: Optional[str] = None

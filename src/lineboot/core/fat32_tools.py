@@ -173,13 +173,35 @@ def write_split_boot_stub_grub_cfg(
     return written
 
 
+def remove_same_arch_chainload_entries(boot_dir: Path) -> List[Path]:
+    """Remove any LineBoot chainload menuentry block from grub.cfg files under boot_dir."""
+    boot_dir = Path(boot_dir)
+    cfgs = _find_grub_cfg_files(boot_dir)
+    if not cfgs:
+        return []
+    block_re = re.compile(
+        r"\n?" + re.escape(_CHAINLOAD_BEGIN) + r".*?" + re.escape(_CHAINLOAD_END) + r"\n?",
+        re.DOTALL,
+    )
+    updated: List[Path] = []
+    for cfg in cfgs:
+        text = cfg.read_text(encoding="utf-8", errors="replace")
+        if _CHAINLOAD_BEGIN not in text or _CHAINLOAD_END not in text:
+            continue
+        new_text = block_re.sub("\n", text)
+        new_text = re.sub(r"\n{3,}", "\n\n", new_text).rstrip("\n") + "\n"
+        cfg.write_text(new_text, encoding="utf-8", newline="\n")
+        updated.append(cfg)
+    return updated
+
+
 def inject_same_arch_chainload_entries(
     primary_boot_dir: Path,
     peer_entries: List[Tuple[str, str, str]],
 ) -> List[Path]:
     """Inject idempotent chainloader menuentry blocks for additional same-arch tail ESPs."""
     if not peer_entries:
-        return []
+        return remove_same_arch_chainload_entries(primary_boot_dir)
     primary_boot_dir = Path(primary_boot_dir)
     cfgs = _find_grub_cfg_files(primary_boot_dir)
     if not cfgs:

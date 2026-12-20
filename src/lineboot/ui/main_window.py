@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 
 from lineboot.core.backup_manager import scan_disk_data
 from lineboot.core.clone_engine import MasterCloneEngine, inspect_master_disk
+from lineboot.core.disk_manager import IncrementalUsbManager, inspect_managed_disk
 from lineboot.core.flash_engine import MixFlashEngine
 from lineboot.core.iso_inspector import UnsupportedImageError, inspect_image
 from lineboot.core.models import (
@@ -14,6 +15,7 @@ from lineboot.core.models import (
     DiskLayoutPlan,
     DiskScanReport,
     IsoInfo,
+    ManagedDiskInfo,
     MasterDiskSummary,
     TailWriteMode,
     TaskProgress,
@@ -56,6 +58,7 @@ from lineboot.ui.widgets.diag_panel import DiagPanel
 from lineboot.ui.widgets.disk_grid import DiskGridWidget
 from lineboot.ui.widgets.image_list import ImageListWidget
 from lineboot.ui.widgets.log_drawer import LogDrawer
+from lineboot.ui.widgets.manage_panel import ManagePanel
 from lineboot.ui.widgets.partition_ruler import PartitionRulerWidget
 from lineboot.ui.widgets.settings_dialog import SettingsDialog
 
@@ -106,7 +109,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._scan_reports: Dict[str, DiskScanReport] = {}
         self._current_plan: Optional[DiskLayoutPlan] = None
         self._master_summary: Optional[MasterDiskSummary] = None
-        self._active_tab = 0  # 0 = mix flash, 1 = clone
+        self._managed_info: Optional[ManagedDiskInfo] = None
+        self._active_tab = 0  # 0 = mix flash, 1 = clone, 2 = diag, 3 = manage
+        self._worker_tab = 0
+        self._pending_manage_refresh = False
+        self._clear_manage_queue_on_done = False
         self._busy = False
         self._cancel_event = threading.Event()
         self._worker_thread: Optional[QtCore.QThread] = None
@@ -159,6 +166,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tab_mix_btn.setCursor(CURSOR_POINTING_HAND)
         self.tab_mix_btn.clicked.connect(lambda: self.switch_tab(0))
         tl.addWidget(self.tab_mix_btn)
+
+        self.tab_manage_btn = QtWidgets.QPushButton("U盘管理")
+        self.tab_manage_btn.setObjectName("NavTab")
+        self.tab_manage_btn.setProperty("active", "false")
+        self.tab_manage_btn.setCursor(CURSOR_POINTING_HAND)
+        self.tab_manage_btn.clicked.connect(lambda: self.switch_tab(3))
+        tl.addWidget(self.tab_manage_btn)
 
         self.tab_clone_btn = QtWidgets.QPushButton("母盘克隆")
         self.tab_clone_btn.setObjectName("NavTab")
@@ -220,6 +234,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.diag_panel.refreshRequested.connect(self.refresh_disks)
         self.diag_panel.disk_combo.currentIndexChanged.connect(lambda _i: self._update_bottom_bar())
         self.stack.addWidget(self.diag_panel)
+
+        self.manage_panel = ManagePanel()
+        self.manage_panel.refreshRequested.connect(self.refresh_disks)
+        self.manage_panel.diskChanged.connect(self._on_manage_disk_changed)
+        self.manage_panel.queueChanged.connect(self._update_bottom_bar)
+        self.manage_panel.deleteTailRequested.connect(self._on_manage_delete_tail)
+        self.manage_panel.deleteVentoyFileRequested.connect(self._on_manage_delete_ventoy_file)
+        self.manage_panel.reclaimGapRequested.connect(self._on_manage_reclaim_gap)
+        self.stack.addWidget(self.manage_panel)
 
         bl.addWidget(self.stack)
         scroll.setWidget(body_holder)
@@ -344,6 +367,7 @@ class MainWindow(QtWidgets.QMainWindow):
             (self.tab_mix_btn, index == 0),
             (self.tab_clone_btn, index == 1),
             (self.tab_diag_btn, index == 2),
+            (self.tab_manage_btn, index == 3),
         ):
             btn.setProperty("active", "true" if is_active else "false")
             btn.style().unpolish(btn)
@@ -428,6 +452,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._recompute_plan()
         self.clone_panel.set_disks(self._disks, self._scan_reports)
         self.diag_panel.set_disks(self._disks)
+        self.manage_panel.set_disks(self._disks)
+        cur_mid = self.manage_panel.current_disk_id()
+        if cur_mid:
+            self._on_manage_disk_changed(cur_mid)
+        else:
+            self._managed_info = None
+            self.manage_panel.set_managed_info(None)
         self.log_drawer.append_log(f"已刷新 U 盘列表：发现 {len(self._disks)} 个安全可移动设备")
 
     def _selected_mix_disk_ids(self) -> List[str]:
@@ -508,6 +539,72 @@ class MainWindow(QtWidgets.QMainWindow):
             self.clone_panel.set_master_summary(None, error=str(exc))
         self._update_bottom_bar()
 
+    def _on_manage_disk_changed(self, disk_id: str) -> None:
+        if not disk_id:
+            self._managed_info = None
+            self.manage_panel.set_managed_info(None)
+            self._update_bottom_bar()
+            return
+        try:
+            info = inspect_managed_disk(self.backend, disk_id)
+            self._managed_info = info
+            self.manage_panel.set_managed_info(info)
+        except Exception as exc:
+            self._managed_info = None
+            self.manage_panel.set_managed_info(None, error=str(exc))
+        self._update_bottom_bar()
+
+    def _on_manage_delete_tail(self, disk_id: str, item_id: str, reclaim_if_adjacent: bool) -> None:
+        if self._busy:
+            return
+        shield = bool(self.config.get("shield_vtoyefi_arm64", True))
+        self._cancel_event.clear()
+        self._pending_manage_refresh = True
+        self._clear_manage_queue_on_done = False
+
+        def _job(progress_cb, log_cb):
+            mgr = IncrementalUsbManager(self.backend)
+            res = mgr.delete_tail_item(
+                disk_id,
+                item_id,
+                reclaim_if_adjacent=reclaim_if_adjacent,
+                shield_vtoyefi_arm64=shield,
+                progress_cb=progress_cb,
+                log_cb=log_cb,
+            )
+            return {disk_id: res}
+
+        self._start_worker(_job, target_tab=3)
+
+    def _on_manage_delete_ventoy_file(self, disk_id: str, rel_path: str) -> None:
+        if self._busy:
+            return
+        self._cancel_event.clear()
+        self._pending_manage_refresh = True
+        self._clear_manage_queue_on_done = False
+
+        def _job(progress_cb, log_cb):
+            _ = progress_cb
+            mgr = IncrementalUsbManager(self.backend)
+            res = mgr.delete_ventoy_file(disk_id, rel_path, log_cb=log_cb)
+            return {disk_id: res}
+
+        self._start_worker(_job, target_tab=3)
+
+    def _on_manage_reclaim_gap(self, disk_id: str) -> None:
+        if self._busy:
+            return
+        self._cancel_event.clear()
+        self._pending_manage_refresh = True
+        self._clear_manage_queue_on_done = False
+
+        def _job(progress_cb, log_cb):
+            mgr = IncrementalUsbManager(self.backend)
+            res = mgr.reclaim_adjacent_gap(disk_id, progress_cb=progress_cb, log_cb=log_cb)
+            return {disk_id: res}
+
+        self._start_worker(_job, target_tab=3)
+
     def _update_bottom_bar(self) -> None:
         if self._busy:
             self.primary_btn.setEnabled(False)
@@ -558,6 +655,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 note = f" · {dirty_cnt} 盘含原有数据（开始前将提示备份）" if dirty_cnt else ""
                 self.summary_lbl.setText(f"1 母盘 → {len(tids)} 目标盘并发克隆{note}")
                 self.primary_btn.setEnabled(True)
+        elif self._active_tab == 3:
+            self.primary_btn.setText("增量写入新镜像 →")
+            ok, msg = self.manage_panel.can_apply_queue()
+            self.summary_lbl.setText(msg)
+            self.primary_btn.setEnabled(ok)
         else:
             self.primary_btn.setText("读取当前盘日志 →")
             did = self.diag_panel.current_disk_id()
@@ -588,6 +690,35 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_primary_clicked(self) -> None:
         if self._active_tab == 2:
             self.diag_panel.read_current_disk()
+            return
+        if self._active_tab == 3:
+            disk_id = self.manage_panel.current_disk_id()
+            queue = self.manage_panel.queued_images()
+            ok, _msg = self.manage_panel.can_apply_queue()
+            if not disk_id or not queue or not ok:
+                return
+            overrides = self.manage_panel.mode_overrides()
+            shield = bool(self.config.get("shield_vtoyefi_arm64", True))
+            boot_log = bool(self.config.get("enable_boot_logging", True))
+            self._cancel_event.clear()
+            self._pending_manage_refresh = True
+            self._clear_manage_queue_on_done = True
+
+            def _job(progress_cb, log_cb):
+                mgr = IncrementalUsbManager(self.backend)
+                res = mgr.add_images(
+                    disk_id=disk_id,
+                    images=queue,
+                    mode_overrides=overrides,
+                    shield_vtoyefi_arm64=shield,
+                    enable_boot_logging=boot_log,
+                    progress_cb=progress_cb,
+                    log_cb=log_cb,
+                    cancel_event=self._cancel_event,
+                )
+                return {disk_id: res}
+
+            self._start_worker(_job, target_tab=3)
             return
         if self.ventoy_bundle is None:
             self.open_settings()
@@ -621,7 +752,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     enable_boot_logging=boot_log,
                 )
 
-            self._start_worker(_job)
+            self._start_worker(_job, target_tab=0)
         else:
             mid = self.clone_panel.current_master_id()
             tids = self.clone_panel.selected_target_ids()
@@ -645,12 +776,14 @@ class MainWindow(QtWidgets.QMainWindow):
                     cancel_event=self._cancel_event,
                 )
 
-            self._start_worker(_job)
+            self._start_worker(_job, target_tab=1)
 
-    def _start_worker(self, fn) -> None:
+    def _start_worker(self, fn, target_tab: int = 0) -> None:
         self._busy = True
+        self._worker_tab = target_tab
         self.disk_grid.set_busy(True)
         self.clone_panel.set_busy(True)
+        self.manage_panel.set_busy(True)
         self.add_img_btn.setEnabled(False)
         self.refresh_btn.setEnabled(False)
         self._update_bottom_bar()
@@ -669,8 +802,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @Slot(object)
     def _on_worker_progress(self, tp: TaskProgress) -> None:
-        if self._active_tab == 0:
+        if self._worker_tab == 0:
             self.disk_grid.update_progress(tp)
+        elif self._worker_tab == 3:
+            self.manage_panel.update_progress(tp)
         else:
             self.clone_panel.update_progress(tp)
 
@@ -679,11 +814,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._busy = False
         self.disk_grid.set_busy(False)
         self.clone_panel.set_busy(False)
+        self.manage_panel.set_busy(False)
         self.add_img_btn.setEnabled(True)
         self.refresh_btn.setEnabled(True)
         done_cnt = sum(1 for r in results.values() if r.status == TaskStatus.DONE)
         fail_cnt = sum(1 for r in results.values() if r.status == TaskStatus.FAILED)
         self.log_drawer.append_log(f"批次结束：成功 {done_cnt} 盘，失败 {fail_cnt} 盘")
+        if self._pending_manage_refresh:
+            self._pending_manage_refresh = False
+            if self._clear_manage_queue_on_done and fail_cnt == 0 and done_cnt > 0:
+                self.manage_panel.clear_queue()
+            self._clear_manage_queue_on_done = False
+            self.refresh_disks()
         self._update_bottom_bar()
 
     def _request_cancel(self) -> None:

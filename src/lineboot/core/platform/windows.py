@@ -14,6 +14,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from contextlib import contextmanager
 
 from lineboot.core.fat_reader import format_fat32_stream
+from lineboot.core.iso_inspector import GPT_TYPE_ESP
 from lineboot.core.models import DiskInfo, LocalVolumeInfo, PartitionInfo
 from lineboot.core.platform.base import (
     DiskBackend,
@@ -24,6 +25,7 @@ from lineboot.core.ventoy_native import (
     ALIGN_1MIB_SECTORS,
     GPT_RESERVED_SECTORS,
     SECTOR_SIZE,
+    VTOYEFI_SECTORS,
     guid_str_to_mixed_endian_bytes,
 )
 from lineboot.core.ventoy_provider import VentoyBundle
@@ -336,6 +338,49 @@ def _disk_num_from_id(disk_id: str) -> int:
     return int(disk_id[len("win-disk-") :])
 
 
+def parse_windows_supported_size_json(json_str: str) -> Tuple[int, int]:
+    """Parse Get-PartitionSupportedSize JSON output and return (size_min, size_max) in bytes."""
+    data = json.loads(json_str or "{}")
+    if isinstance(data, list):
+        data = data[0] if data else {}
+    size_min = int(data.get("SizeMin", 0) or 0)
+    size_max = int(data.get("SizeMax", 0) or 0)
+    return size_min, size_max
+
+
+def build_ventoy_win_cli_args(
+    cli_exe: Path,
+    disk_num: int,
+    reserve_mb: int,
+    fs: str = "NTFS",
+) -> List[str]:
+    """Build official Ventoy2Disk.exe VTOYCLI argument list."""
+    return [
+        str(cli_exe),
+        "VTOYCLI",
+        "/I",
+        f"/PhyDrive:{disk_num}",
+        "/GPT",
+        f"/FS:{fs.upper()}",
+        f"/R:{int(max(0, reserve_mb))}",
+    ]
+
+
+def _align_up_1mib_bytes(n: int) -> int:
+    mib = 1024 * 1024
+    if n <= 0:
+        return 0
+    return ((n + mib - 1) // mib) * mib
+
+
+def _is_vtoyefi_part(part: PartitionInfo) -> bool:
+    return (
+        part.label.upper() == "VTOYEFI"
+        or part.name.upper() == "VTOYEFI"
+        or (part.size_bytes == VTOYEFI_SECTORS * SECTOR_SIZE and part.type_guid.upper() == GPT_TYPE_ESP.upper())
+    )
+
+
 class WindowsDiskBackend(DiskBackend):
     """Real Windows disk backend using CIM queries, Ventoy2Disk CLI, and Win32 IOCTLs."""
 
@@ -357,7 +402,29 @@ class WindowsDiskBackend(DiskBackend):
         vols_json = _run_powershell(
             "Get-Volume | Select-Object DriveLetter,FileSystemLabel,FileSystem | ConvertTo-Json -Compress"
         )
-        return parse_windows_disks_json(disks_json, parts_json, vols_json)
+        disks = parse_windows_disks_json(disks_json, parts_json, vols_json)
+        if self.is_elevated():
+            k32 = _get_kernel32()
+            for disk in disks:
+                try:
+                    disk_num = _disk_num_from_id(disk.disk_id)
+                    handle = self._open_disk_handle(disk_num, write=False)
+                    try:
+                        _buf, _hdr, entries = self._get_drive_layout_buffer(handle)
+                        gpt_names = {
+                            int(e.PartitionNumber): str(e.Info.Gpt.Name).split("\x00", 1)[0].strip()
+                            for e in entries
+                            if e.PartitionStyle == PARTITION_STYLE_GPT
+                        }
+                    finally:
+                        k32.CloseHandle(handle)
+                    for part in disk.partitions:
+                        gname = gpt_names.get(part.index, "")
+                        if gname and (not part.name or part.name != gname):
+                            part.name = gname
+                except Exception:
+                    continue
+        return disks
 
     def get_disk_info(self, disk_id: str) -> DiskInfo:
         for d in self.list_usb_disks():
@@ -473,16 +540,9 @@ class WindowsDiskBackend(DiskBackend):
             if log_file.exists():
                 log_file.unlink()
 
-            cmd = [
-                str(cli_exe),
-                "VTOYCLI",
-                "/I",
-                f"/PhyDrive:{disk_num}",
-                "/GPT",
-                f"/R:{int(max(0, reserve_mb))}",
-            ]
+            cmd = build_ventoy_win_cli_args(cli_exe, disk_num, reserve_mb, fs="NTFS")
             if progress_cb:
-                progress_cb(0.1, "正在调用 Ventoy2Disk 初始化 GPT")
+                progress_cb(0.1, "正在调用 Ventoy2Disk 初始化 GPT (NTFS)")
             proc = subprocess.Popen(cmd, cwd=str(bundle.root_dir))
             timeout_s = 180
             start = time.time()
@@ -499,8 +559,18 @@ class WindowsDiskBackend(DiskBackend):
             if result_txt != "0":
                 detail = log_file.read_text(encoding="utf-8", errors="ignore")[-400:] if log_file.exists() else ""
                 raise DiskOperationError(f"Ventoy 安装失败 (cli_done={result_txt}): {detail}")
+        time.sleep(0.5)
+        disk_after = self.get_disk_info(disk_id)
+        p1 = next((p for p in disk_after.partitions if p.index == 1), None)
+        if p1 is not None and p1.fs_type.upper() != "NTFS":
+            _run_powershell(
+                f"Format-Volume -Partition (Get-Partition -DiskNumber {disk_num} -PartitionNumber 1) "
+                "-FileSystem NTFS -NewFileSystemLabel 'Ventoy' -AllocationUnitSize 4096 -Confirm:$false -Force | Out-Null",
+                timeout=120,
+            )
+            time.sleep(0.5)
         if progress_cb:
-            progress_cb(1.0, "Ventoy GPT 安装完成")
+            progress_cb(1.0, "Ventoy GPT (NTFS) 安装完成")
 
     def toggle_vtoyefi_arm64(self, disk_id: str, disable: bool) -> bool:
         mp = self.mount_partition(disk_id, 2)
@@ -573,8 +643,29 @@ class WindowsDiskBackend(DiskBackend):
             handle, IOCTL_DISK_UPDATE_PROPERTIES, None, 0, None, 0, ctypes.byref(ret), None
         )
 
+    def _write_raw_disk_offset(self, handle, byte_offset: int, data: bytes) -> None:
+        k32 = _get_kernel32()
+        ok_seek = k32.SetFilePointerEx(handle, ctypes.c_longlong(byte_offset), None, 0)
+        if not ok_seek:
+            raise DiskOperationError(f"SetFilePointerEx 失败 ({ctypes.get_last_error()})")
+        view = memoryview(data)
+        pos = 0
+        while pos < len(data):
+            chunk = bytes(view[pos : pos + _CHUNK_SIZE])
+            written = wintypes.DWORD(0)
+            ok = k32.WriteFile(handle, chunk, len(chunk), ctypes.byref(written), None)
+            if not ok or written.value == 0:
+                raise DiskOperationError(f"WriteFile 失败 ({ctypes.get_last_error()})")
+            pos += written.value
+        k32.FlushFileBuffers(handle)
+
     def create_gpt_partition(
-        self, disk_id: str, size_bytes: int, type_guid: str, name: str
+        self,
+        disk_id: str,
+        size_bytes: int,
+        type_guid: str,
+        name: str,
+        start_lba: Optional[int] = None,
     ) -> PartitionInfo:
         k32 = _get_kernel32()
         disk = self.get_disk_info(disk_id)
@@ -583,14 +674,31 @@ class WindowsDiskBackend(DiskBackend):
         handle = self._open_disk_handle(disk_num, write=True)
         try:
             _buf, hdr, entries = self._get_drive_layout_buffer(handle)
+            usable_start = hdr.Gpt.StartingUsableOffset
             usable_end = hdr.Gpt.StartingUsableOffset + hdr.Gpt.UsableLength
             align = ALIGN_1MIB_SECTORS * SECTOR_SIZE
-            last_end = max([e.StartingOffset + e.PartitionLength for e in entries], default=align)
-            start_off = ((last_end + align - 1) // align) * align
-            aligned_size = ((size_bytes + align - 1) // align) * align
-            if start_off + aligned_size > usable_end:
-                raise DiskOperationError(f"磁盘末尾保留空间不足，无法创建分区 {name}")
-            new_num = max([e.PartitionNumber for e in entries], default=0) + 1
+            aligned_size = max(align, ((size_bytes + align - 1) // align) * align)
+            if start_lba is not None:
+                start_off = start_lba * SECTOR_SIZE
+                if start_off % align != 0:
+                    raise DiskOperationError(f"分区起始扇区未按 1 MiB 对齐: {start_lba}")
+                if start_off < usable_start or start_off + aligned_size > usable_end:
+                    raise DiskOperationError(f"指定区间超出可用 GPT 范围，无法创建分区 {name}")
+                for e in entries:
+                    e_start = e.StartingOffset
+                    e_end = e.StartingOffset + e.PartitionLength
+                    if not (start_off + aligned_size <= e_start or start_off >= e_end):
+                        raise DiskOperationError(f"指定区间与已有分区 {e.PartitionNumber} 重叠，无法创建 {name}")
+                used_nums = {int(e.PartitionNumber) for e in entries}
+                new_num = 3
+                while new_num in used_nums:
+                    new_num += 1
+            else:
+                last_end = max([e.StartingOffset + e.PartitionLength for e in entries], default=align)
+                start_off = ((last_end + align - 1) // align) * align
+                if start_off + aligned_size > usable_end:
+                    raise DiskOperationError(f"磁盘末尾保留空间不足，无法创建分区 {name}")
+                new_num = max([int(e.PartitionNumber) for e in entries], default=0) + 1
             ent = PARTITION_INFORMATION_EX()
             ent.PartitionStyle = PARTITION_STYLE_GPT
             ent.StartingOffset = start_off
@@ -617,6 +725,198 @@ class WindowsDiskBackend(DiskBackend):
             )
         finally:
             k32.CloseHandle(handle)
+
+    def delete_gpt_partition(self, disk_id: str, part_index: int) -> None:
+        if part_index < 3:
+            raise DiskOperationError(f"拒绝删除受保护的 Ventoy 核心分区 {part_index}")
+        disk = self.get_disk_info(disk_id)
+        assert_safe_target_disk(disk)
+        disk_num = _disk_num_from_id(disk_id)
+        try:
+            _run_powershell(
+                f"Remove-Partition -DiskNumber {disk_num} -PartitionNumber {part_index} -Confirm:$false",
+                timeout=60,
+            )
+            time.sleep(0.5)
+            return
+        except DiskOperationError:
+            pass
+        k32 = _get_kernel32()
+        with self._lock_and_dismount_disk_volumes(disk):
+            handle = self._open_disk_handle(disk_num, write=True)
+            try:
+                _buf, hdr, entries = self._get_drive_layout_buffer(handle)
+                kept = [e for e in entries if e.PartitionNumber != part_index]
+                if len(kept) == len(entries):
+                    raise DiskOperationError(f"未找到分区 {part_index}")
+                for e in kept:
+                    e.RewritePartition = 0
+                self._write_drive_layout(handle, hdr, kept)
+            finally:
+                k32.CloseHandle(handle)
+        time.sleep(0.5)
+
+    def get_partition_shrink_min_bytes(self, disk_id: str, part_index: int) -> int:
+        disk = self.get_disk_info(disk_id)
+        part = next((p for p in disk.partitions if p.index == part_index), None)
+        if part is None:
+            raise DiskOperationError(f"未找到分区 {part_index}")
+        if part.fs_type.upper() != "NTFS":
+            raise DiskOperationError(f"仅支持无损压缩 NTFS 分区（当前为 {part.fs_type or '未知'}）")
+        disk_num = _disk_num_from_id(disk_id)
+        out = _run_powershell(
+            f"Get-PartitionSupportedSize -DiskNumber {disk_num} -PartitionNumber {part_index} "
+            "| Select-Object SizeMin,SizeMax | ConvertTo-Json -Compress",
+            timeout=120,
+        )
+        size_min, _size_max = parse_windows_supported_size_json(out)
+        if size_min <= 0:
+            raise DiskOperationError("无法获取 NTFS 分区最小可压缩边界")
+        return min(part.size_bytes, _align_up_1mib_bytes(size_min + 64 * 1024 * 1024))
+
+    def shrink_ntfs_and_relocate_vtoyefi(
+        self, disk_id: str, shrink_bytes: int
+    ) -> Tuple[PartitionInfo, PartitionInfo]:
+        k32 = _get_kernel32()
+        disk = self.get_disk_info(disk_id)
+        assert_safe_target_disk(disk)
+        mib = 1024 * 1024
+        if shrink_bytes <= 0 or shrink_bytes % mib != 0:
+            raise DiskOperationError("压缩大小必须为正的 1 MiB 整数倍")
+        parts = {p.index: p for p in disk.partitions}
+        if 1 not in parts or 2 not in parts:
+            raise DiskOperationError("目标盘不是有效的 Ventoy GPT 启动盘")
+        p1, p2 = parts[1], parts[2]
+        if p1.fs_type.upper() != "NTFS":
+            raise DiskOperationError(f"仅支持无损压缩 NTFS 主区（当前为 {p1.fs_type or '未知'}）")
+        if not _is_vtoyefi_part(p2) or p2.start_lba != p1.start_lba + p1.sector_count:
+            raise DiskOperationError("VTOYEFI 与 Ventoy 主区不相邻，无法安全无损压缩")
+
+        min_bytes = self.get_partition_shrink_min_bytes(disk_id, 1)
+        new_p1_bytes = p1.size_bytes - shrink_bytes
+        if new_p1_bytes < max(min_bytes, 256 * mib):
+            raise DiskOperationError(
+                f"压缩后主区 {new_p1_bytes // mib} MiB 小于安全下限 {max(min_bytes, 256 * mib) // mib} MiB"
+            )
+
+        with self.open_partition_raw_reader(disk_id, 2) as r2:
+            vtoyefi_blob = r2.read(p2.size_bytes)
+        if len(vtoyefi_blob) != p2.size_bytes or vtoyefi_blob[510:512] != b"\x55\xAA":
+            raise DiskOperationError("读取 VTOYEFI 镜像校验失败，已中止压缩以保护引导区")
+
+        disk_num = _disk_num_from_id(disk_id)
+        _run_powershell(
+            f"Resize-Partition -DiskNumber {disk_num} -PartitionNumber 1 -Size {new_p1_bytes}",
+            timeout=300,
+        )
+        time.sleep(0.5)
+
+        handle_ro = self._open_disk_handle(disk_num, write=False)
+        try:
+            _buf, _hdr, ro_entries = self._get_drive_layout_buffer(handle_ro)
+            p1_ent = next((e for e in ro_entries if e.PartitionNumber == 1), None)
+            if p1_ent is None:
+                raise DiskOperationError("压缩后未找到 Ventoy 主区表项")
+            actual_p1_end_lba = (p1_ent.StartingOffset + p1_ent.PartitionLength) // SECTOR_SIZE - 1
+        finally:
+            k32.CloseHandle(handle_ro)
+
+        old_p2_start_lba = p2.start_lba
+        new_p2_start_lba = actual_p1_end_lba + 1
+        non_overlapping = (new_p2_start_lba + p2.sector_count) <= old_p2_start_lba
+
+        disk_cur = self.get_disk_info(disk_id)
+        with self._lock_and_dismount_disk_volumes(disk_cur):
+            handle = self._open_disk_handle(disk_num, write=True)
+            try:
+                _buf, hdr, entries = self._get_drive_layout_buffer(handle)
+                for e in entries:
+                    if e.PartitionNumber == 2:
+                        e.StartingOffset = new_p2_start_lba * SECTOR_SIZE
+                        e.PartitionLength = p2.size_bytes
+                        e.RewritePartition = 1
+                    else:
+                        e.RewritePartition = 0
+                if non_overlapping:
+                    self._write_raw_disk_offset(handle, new_p2_start_lba * SECTOR_SIZE, vtoyefi_blob)
+                    self._write_drive_layout(handle, hdr, entries)
+                    self._write_raw_disk_offset(handle, old_p2_start_lba * SECTOR_SIZE, b"\x00" * 65536)
+                else:
+                    self._write_drive_layout(handle, hdr, entries)
+                    self._write_raw_disk_offset(handle, new_p2_start_lba * SECTOR_SIZE, vtoyefi_blob)
+            finally:
+                k32.CloseHandle(handle)
+        time.sleep(0.8)
+        updated = self.get_disk_info(disk_id)
+        up = {p.index: p for p in updated.partitions}
+        return up[1], up[2]
+
+    def expand_ntfs_and_relocate_vtoyefi(
+        self, disk_id: str, target_p2_end_lba: int
+    ) -> Tuple[PartitionInfo, PartitionInfo]:
+        k32 = _get_kernel32()
+        disk = self.get_disk_info(disk_id)
+        assert_safe_target_disk(disk)
+        parts = {p.index: p for p in disk.partitions}
+        if 1 not in parts or 2 not in parts:
+            raise DiskOperationError("目标盘不是有效的 Ventoy GPT 启动盘")
+        p1, p2 = parts[1], parts[2]
+        if p1.fs_type.upper() != "NTFS":
+            raise DiskOperationError(f"仅支持无损扩容 NTFS 主区（当前为 {p1.fs_type or '未知'}）")
+        old_p2_start_lba = p2.start_lba
+        old_p2_end_lba = p2.start_lba + p2.sector_count - 1
+        if not _is_vtoyefi_part(p2) or old_p2_start_lba != p1.start_lba + p1.sector_count:
+            raise DiskOperationError("VTOYEFI 与 Ventoy 主区不相邻，无法安全扩容")
+        if target_p2_end_lba <= old_p2_end_lba:
+            raise DiskOperationError("目标 VTOYEFI 结束位置必须大于当前位置")
+        total_sectors = disk.size_bytes // SECTOR_SIZE
+        usable_end_lba = total_sectors - GPT_RESERVED_SECTORS - 1
+        new_p2_start_lba = target_p2_end_lba - p2.sector_count + 1
+        if target_p2_end_lba > usable_end_lba:
+            raise DiskOperationError("目标位置超出磁盘 GPT 可用末尾")
+        for other in disk.partitions:
+            if other.index >= 3:
+                o_end = other.start_lba + other.sector_count - 1
+                if not (target_p2_end_lba < other.start_lba or new_p2_start_lba > o_end):
+                    raise DiskOperationError(f"扩容区间与分区 {other.name} 重叠")
+
+        with self.open_partition_raw_reader(disk_id, 2) as r2:
+            vtoyefi_blob = r2.read(p2.size_bytes)
+        if len(vtoyefi_blob) != p2.size_bytes or vtoyefi_blob[510:512] != b"\x55\xAA":
+            raise DiskOperationError("读取 VTOYEFI 镜像校验失败，已中止扩容以保护引导区")
+
+        disk_num = _disk_num_from_id(disk_id)
+        non_overlapping = new_p2_start_lba > old_p2_end_lba
+        with self._lock_and_dismount_disk_volumes(disk):
+            handle = self._open_disk_handle(disk_num, write=True)
+            try:
+                _buf, hdr, entries = self._get_drive_layout_buffer(handle)
+                for e in entries:
+                    if e.PartitionNumber == 2:
+                        e.StartingOffset = new_p2_start_lba * SECTOR_SIZE
+                        e.PartitionLength = p2.size_bytes
+                        e.RewritePartition = 1
+                    else:
+                        e.RewritePartition = 0
+                if non_overlapping:
+                    self._write_raw_disk_offset(handle, new_p2_start_lba * SECTOR_SIZE, vtoyefi_blob)
+                    self._write_drive_layout(handle, hdr, entries)
+                    self._write_raw_disk_offset(handle, old_p2_start_lba * SECTOR_SIZE, b"\x00" * 65536)
+                else:
+                    self._write_drive_layout(handle, hdr, entries)
+                    self._write_raw_disk_offset(handle, new_p2_start_lba * SECTOR_SIZE, vtoyefi_blob)
+            finally:
+                k32.CloseHandle(handle)
+        time.sleep(0.8)
+        new_p1_bytes = (new_p2_start_lba - p1.start_lba) * SECTOR_SIZE
+        _run_powershell(
+            f"Resize-Partition -DiskNumber {disk_num} -PartitionNumber 1 -Size {new_p1_bytes}",
+            timeout=300,
+        )
+        time.sleep(0.5)
+        updated = self.get_disk_info(disk_id)
+        up = {p.index: p for p in updated.partitions}
+        return up[1], up[2]
 
     def set_gpt_partition_type(
         self, disk_id: str, part_index: int, type_guid: str, name: Optional[str] = None

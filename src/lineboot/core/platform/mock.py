@@ -8,7 +8,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from lineboot.core.fat_reader import extract_fat_image
 from lineboot.core.iso_inspector import GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP
@@ -77,6 +77,7 @@ class _MockDiskState:
     root_dir: Path
     partitions: List[_MockPartitionState] = field(default_factory=list)
     vtoyefi_arm64_disabled: bool = False
+    unmovable_floor_bytes: int = 0
 
     def to_info(self) -> DiskInfo:
         return DiskInfo(
@@ -202,6 +203,17 @@ class MockDiskBackend(DiskBackend):
         self._local_volumes.append(vol)
         return vol
 
+    def set_mock_ntfs_min_floor(self, disk_id: str, floor_bytes: int) -> None:
+        with self._lock:
+            state = self._get_state(disk_id)
+            state.unmovable_floor_bytes = max(0, int(floor_bytes))
+
+    def set_mock_part_fs(self, disk_id: str, part_index: int, fs_type: str) -> None:
+        with self._lock:
+            state = self._get_state(disk_id)
+            p = self._get_part(state, part_index)
+            p.fs_type = fs_type
+
     def _get_state(self, disk_id: str) -> _MockDiskState:
         if disk_id not in self._disks:
             raise DiskOperationError(f"Unknown mock disk: {disk_id}")
@@ -278,6 +290,7 @@ class MockDiskBackend(DiskBackend):
                     child.unlink()
             state.partitions.clear()
             state.vtoyefi_arm64_disabled = False
+            state.unmovable_floor_bytes = 0
 
             p1_dir = state.root_dir / "part1_ventoy"
             p2_dir = state.root_dir / "part2_vtoyefi"
@@ -304,7 +317,7 @@ class MockDiskBackend(DiskBackend):
                     sector_count=part1_end - part1_start + 1,
                     type_guid=GPT_TYPE_BASIC_DATA,
                     name="Ventoy",
-                    fs_type="exFAT",
+                    fs_type="NTFS",
                     label="Ventoy",
                     mount_dir=p1_dir,
                     uuid="VENT-0001",
@@ -363,22 +376,50 @@ class MockDiskBackend(DiskBackend):
             ).exists()
 
     def create_gpt_partition(
-        self, disk_id: str, size_bytes: int, type_guid: str, name: str
+        self,
+        disk_id: str,
+        size_bytes: int,
+        type_guid: str,
+        name: str,
+        start_lba: Optional[int] = None,
     ) -> PartitionInfo:
         with self._lock:
             state = self._get_state(disk_id)
             assert_safe_target_disk(state.to_info())
-            next_idx = max([p.index for p in state.partitions], default=0) + 1
-            last_end = max([p.start_lba + p.sector_count - 1 for p in state.partitions], default=ALIGN_1MIB_SECTORS - 1)
-            start_lba = ((last_end + 1 + ALIGN_1MIB_SECTORS - 1) // ALIGN_1MIB_SECTORS) * ALIGN_1MIB_SECTORS
-            sectors = max(ALIGN_1MIB_SECTORS, (size_bytes + SECTOR_SIZE - 1) // SECTOR_SIZE)
+            align_bytes = ALIGN_1MIB_SECTORS * SECTOR_SIZE
+            aligned_size = max(align_bytes, ((size_bytes + align_bytes - 1) // align_bytes) * align_bytes)
+            sectors = aligned_size // SECTOR_SIZE
             total_sectors = state.size_bytes // SECTOR_SIZE
-            if start_lba + sectors > total_sectors - GPT_RESERVED_SECTORS:
-                raise DiskOperationError(f"磁盘 {disk_id} 末尾保留空间不足，无法创建分区 {name}")
+            if start_lba is not None:
+                if start_lba % ALIGN_1MIB_SECTORS != 0:
+                    raise DiskOperationError(f"分区起始扇区未按 1 MiB 对齐: {start_lba}")
+                end_lba = start_lba + sectors - 1
+                if start_lba < ALIGN_1MIB_SECTORS or end_lba > total_sectors - GPT_RESERVED_SECTORS - 1:
+                    raise DiskOperationError(f"磁盘 {disk_id} 指定区间超出可用 GPT 范围，无法创建 {name}")
+                for existing in state.partitions:
+                    ex_end = existing.start_lba + existing.sector_count - 1
+                    if not (end_lba < existing.start_lba or start_lba > ex_end):
+                        raise DiskOperationError(
+                            f"磁盘 {disk_id} 指定区间与分区 {existing.name} 重叠，无法创建 {name}"
+                        )
+                used = {p.index for p in state.partitions}
+                next_idx = 3
+                while next_idx in used:
+                    next_idx += 1
+            else:
+                next_idx = max([p.index for p in state.partitions], default=0) + 1
+                last_end = max([p.start_lba + p.sector_count - 1 for p in state.partitions], default=ALIGN_1MIB_SECTORS - 1)
+                start_lba = ((last_end + 1 + ALIGN_1MIB_SECTORS - 1) // ALIGN_1MIB_SECTORS) * ALIGN_1MIB_SECTORS
+                if start_lba + sectors > total_sectors - GPT_RESERVED_SECTORS:
+                    raise DiskOperationError(f"磁盘 {disk_id} 末尾保留空间不足，无法创建分区 {name}")
 
             p_dir = state.root_dir / f"part{next_idx}"
+            if p_dir.exists():
+                shutil.rmtree(p_dir)
             p_dir.mkdir(parents=True, exist_ok=True)
             raw_file = state.root_dir / f"part{next_idx}.raw"
+            if raw_file.exists():
+                raw_file.unlink()
             ps = _MockPartitionState(
                 index=next_idx,
                 start_lba=start_lba,
@@ -393,6 +434,95 @@ class MockDiskBackend(DiskBackend):
             )
             state.partitions.append(ps)
             return ps.to_info()
+
+    def delete_gpt_partition(self, disk_id: str, part_index: int) -> None:
+        if part_index < 3:
+            raise DiskOperationError(f"拒绝删除受保护的 Ventoy 核心分区 {part_index}")
+        with self._lock:
+            state = self._get_state(disk_id)
+            assert_safe_target_disk(state.to_info())
+            p = self._get_part(state, part_index)
+            state.partitions = [x for x in state.partitions if x.index != part_index]
+            if p.mount_dir.exists():
+                shutil.rmtree(p.mount_dir, ignore_errors=True)
+            if p.raw_file is not None and p.raw_file.exists():
+                try:
+                    p.raw_file.unlink()
+                except OSError:
+                    pass
+
+    def get_partition_shrink_min_bytes(self, disk_id: str, part_index: int) -> int:
+        with self._lock:
+            state = self._get_state(disk_id)
+            p = self._get_part(state, part_index)
+            if p.fs_type.upper() != "NTFS":
+                raise DiskOperationError(f"仅支持无损压缩 NTFS 分区（当前为 {p.fs_type or '未知'}）")
+            used_bytes = 0
+            if p.mount_dir.exists():
+                for fp in p.mount_dir.rglob("*"):
+                    if fp.is_file():
+                        try:
+                            used_bytes += fp.stat().st_size
+                        except OSError:
+                            pass
+            mib = 1024 * 1024
+            raw_min = max(used_bytes + 64 * mib, state.unmovable_floor_bytes)
+            aligned_min = ((raw_min + mib - 1) // mib) * mib
+            return min(p.size_bytes, aligned_min)
+
+    def shrink_ntfs_and_relocate_vtoyefi(
+        self, disk_id: str, shrink_bytes: int
+    ) -> Tuple[PartitionInfo, PartitionInfo]:
+        with self._lock:
+            state = self._get_state(disk_id)
+            assert_safe_target_disk(state.to_info())
+            mib = 1024 * 1024
+            if shrink_bytes <= 0 or shrink_bytes % mib != 0:
+                raise DiskOperationError("压缩大小必须为正的 1 MiB 整数倍")
+            p1 = self._get_part(state, 1)
+            p2 = self._get_part(state, 2)
+            if p1.fs_type.upper() != "NTFS":
+                raise DiskOperationError(f"仅支持无损压缩 NTFS 主区（当前为 {p1.fs_type or '未知'}）")
+            if p2.start_lba != p1.start_lba + p1.sector_count:
+                raise DiskOperationError("VTOYEFI 与 Ventoy 主区不相邻，无法安全无损压缩")
+            min_bytes = self.get_partition_shrink_min_bytes(disk_id, 1)
+            new_p1_bytes = p1.size_bytes - shrink_bytes
+            if new_p1_bytes < max(min_bytes, 256 * mib):
+                raise DiskOperationError(
+                    f"压缩后主区 {new_p1_bytes // mib} MiB 小于安全下限 {max(min_bytes, 256 * mib) // mib} MiB"
+                )
+            p1.sector_count = new_p1_bytes // SECTOR_SIZE
+            p2.start_lba = p1.start_lba + p1.sector_count
+            return p1.to_info(), p2.to_info()
+
+    def expand_ntfs_and_relocate_vtoyefi(
+        self, disk_id: str, target_p2_end_lba: int
+    ) -> Tuple[PartitionInfo, PartitionInfo]:
+        with self._lock:
+            state = self._get_state(disk_id)
+            assert_safe_target_disk(state.to_info())
+            p1 = self._get_part(state, 1)
+            p2 = self._get_part(state, 2)
+            if p1.fs_type.upper() != "NTFS":
+                raise DiskOperationError(f"仅支持无损扩容 NTFS 主区（当前为 {p1.fs_type or '未知'}）")
+            old_p2_end = p2.start_lba + p2.sector_count - 1
+            if p2.start_lba != p1.start_lba + p1.sector_count:
+                raise DiskOperationError("VTOYEFI 与 Ventoy 主区不相邻，无法安全扩容")
+            if target_p2_end_lba <= old_p2_end:
+                raise DiskOperationError("目标 VTOYEFI 结束位置必须大于当前位置")
+            total_sectors = state.size_bytes // SECTOR_SIZE
+            usable_end = total_sectors - GPT_RESERVED_SECTORS - 1
+            new_p2_start = target_p2_end_lba - p2.sector_count + 1
+            if target_p2_end_lba > usable_end:
+                raise DiskOperationError("目标位置超出磁盘 GPT 可用末尾")
+            for other in state.partitions:
+                if other.index >= 3:
+                    o_end = other.start_lba + other.sector_count - 1
+                    if not (target_p2_end_lba < other.start_lba or new_p2_start > o_end):
+                        raise DiskOperationError(f"扩容区间与分区 {other.name} 重叠")
+            p2.start_lba = new_p2_start
+            p1.sector_count = new_p2_start - p1.start_lba
+            return p1.to_info(), p2.to_info()
 
     def set_gpt_partition_type(
         self,

@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Callable, List, Optional, Set
+from typing import Callable, List, Optional, Set, Tuple
 
 from lineboot.core.models import DiskInfo, LocalVolumeInfo, PartitionInfo
 from lineboot.core.ventoy_provider import VentoyBundle
@@ -66,8 +66,29 @@ class DiskBackend(ABC):
 
     @abstractmethod
     def create_gpt_partition(
-        self, disk_id: str, size_bytes: int, type_guid: str, name: str
+        self,
+        disk_id: str,
+        size_bytes: int,
+        type_guid: str,
+        name: str,
+        start_lba: Optional[int] = None,
     ) -> PartitionInfo: ...
+
+    @abstractmethod
+    def delete_gpt_partition(self, disk_id: str, part_index: int) -> None: ...
+
+    @abstractmethod
+    def get_partition_shrink_min_bytes(self, disk_id: str, part_index: int) -> int: ...
+
+    @abstractmethod
+    def shrink_ntfs_and_relocate_vtoyefi(
+        self, disk_id: str, shrink_bytes: int
+    ) -> Tuple[PartitionInfo, PartitionInfo]: ...
+
+    @abstractmethod
+    def expand_ntfs_and_relocate_vtoyefi(
+        self, disk_id: str, target_p2_end_lba: int
+    ) -> Tuple[PartitionInfo, PartitionInfo]: ...
 
     @abstractmethod
     def set_gpt_partition_type(

@@ -31,7 +31,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Output '== Creating portable zip archive =='
-$ZipPath = Join-Path $Root 'dist\LineBoot-0.1.0-win64-portable.zip'
+$ZipPath = Join-Path $Root 'dist\LineBoot-0.2.0-win64-portable.zip'
 & $PyExe -c "import zipfile; from pathlib import Path; src = Path(r'$Root\dist\LineBoot'); out = Path(r'$ZipPath'); out.unlink(missing_ok=True); zf = zipfile.ZipFile(str(out), 'w', zipfile.ZIP_DEFLATED, compresslevel=6); [zf.write(str(p), arcname=(Path('LineBoot') / p.relative_to(src)).as_posix()) for p in sorted(src.rglob('*')) if p.is_file()]; zf.close(); print(f'Zip created: {out} ({out.stat().st_size / (1024*1024):.1f} MB)')"
 if ($LASTEXITCODE -ne 0) {
     throw "Portable zip creation failed with exit code $LASTEXITCODE"

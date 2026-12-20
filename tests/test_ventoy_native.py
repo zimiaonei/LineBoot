@@ -16,8 +16,12 @@ from lineboot.core.ventoy_native import (
     ALIGN_1MIB_SECTORS,
     SECTOR_SIZE,
     VTOYEFI_SECTORS,
+    GptDiskLayout,
+    GptPartitionSpec,
     install_ventoy_gpt_native,
     parse_gpt_table,
+    read_gpt_layout,
+    write_gpt_layout,
 )
 from lineboot.core.ventoy_provider import (
     _probe_bundle_dir,
@@ -253,3 +257,41 @@ def test_build_deb_embeds_linux_ventoy_preserving_exec_modes(tmp_path: Path) -> 
         assert (by_name["./usr/lib/lineboot/vendor/ventoy/ventoy-1.0.99/tool/x86_64/xzcat"].mode & 0o777) == 0o755
         assert (by_name["./usr/lib/lineboot/vendor/ventoy/ventoy-1.0.99/ventoy/version"].mode & 0o777) == 0o644
         assert not any(name.lower().endswith(".exe") for name in by_name)
+
+
+def test_read_write_gpt_layout_preserves_sparse_slots_and_guids(tmp_path: Path) -> None:
+    root, _core, _vtoy = _make_ventoy_payload(tmp_path / "payload_sparse")
+    bundle = import_local_ventoy_source(root, tmp_path / "unused_sparse")
+    disk_size = 128 * 1024 * 1024
+    total_sectors = disk_size // SECTOR_SIZE
+    disk_file = tmp_path / "sparse.bin"
+    with disk_file.open("wb") as fp:
+        fp.truncate(disk_size)
+    install_ventoy_gpt_native(disk_file, disk_size, reserve_mb=32, bundle=bundle)
+
+    with disk_file.open("r+b") as fp:
+        layout = read_gpt_layout(fp, total_sectors)
+        orig_guid = layout.disk_guid
+        p2_end = layout.slots[2].end_lba
+        slot4_start = ((p2_end + 1 + ALIGN_1MIB_SECTORS - 1) // ALIGN_1MIB_SECTORS) * ALIGN_1MIB_SECTORS + ALIGN_1MIB_SECTORS
+        slot4 = GptPartitionSpec(
+            name="SPARSE-4",
+            type_guid="C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            start_lba=slot4_start,
+            end_lba=slot4_start + 4096 - 1,
+            attributes=0,
+            unique_guid="11111111-2222-3333-4444-555555555555",
+        )
+        layout.slots[4] = slot4
+        write_gpt_layout(fp, total_sectors, layout)
+
+    with disk_file.open("rb") as fp:
+        # Both Primary and Backup GPT CRC32 verified inside read_gpt_layout
+        reloaded = read_gpt_layout(fp, total_sectors)
+        assert reloaded.disk_guid == orig_guid
+        assert sorted(reloaded.slots.keys()) == [1, 2, 4]
+        assert reloaded.slots[4].name == "SPARSE-4"
+        assert reloaded.slots[4].unique_guid == "11111111-2222-3333-4444-555555555555"
+        assert reloaded.slots[4].start_lba == slot4_start
+        assert reloaded.slots[4].end_lba == slot4_start + 4096 - 1
+        assert len(parse_gpt_table(fp, total_sectors)) == 3

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import List, Optional, Tuple
 
-from lineboot.core.models import DiskLayoutPlan, PlannedPartition
+from lineboot.core.models import DiskLayoutPlan, ManagedDiskInfo, PlannedPartition, TailWriteMode
 from lineboot.ui.qt_compat import (
     ALIGN_CENTER,
     ANTIALIAS,
@@ -12,6 +12,7 @@ from lineboot.ui.qt_compat import (
     CURSOR_POINTING_HAND,
     ELIDE_RIGHT,
     EVENT_MOD_LEFT,
+    PEN_DASH,
     PEN_SOLID,
     POLICY_EXPANDING,
     POLICY_FIXED,
@@ -52,6 +53,7 @@ class PartitionRulerWidget(QtWidgets.QWidget):
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self._plan: Optional[DiskLayoutPlan] = None
+        self._managed: Optional[ManagedDiskInfo] = None
         self._hits: List[_SegmentHit] = []
         self.setMinimumHeight(74)
         self.setMaximumHeight(84)
@@ -60,6 +62,12 @@ class PartitionRulerWidget(QtWidgets.QWidget):
 
     def set_plan(self, plan: Optional[DiskLayoutPlan]) -> None:
         self._plan = plan
+        self._managed = None
+        self.update()
+
+    def set_managed_disk(self, info: Optional[ManagedDiskInfo]) -> None:
+        self._managed = info
+        self._plan = None
         self.update()
 
     def _draw_diagonal_hatch(self, painter: QtGui.QPainter, rect: QtCore.QRectF, color: QtGui.QColor) -> None:
@@ -78,6 +86,164 @@ class PartitionRulerWidget(QtWidgets.QWidget):
             x += step
         painter.restore()
 
+    def _layout_entries_to_segments(
+        self,
+        bar_rect: QtCore.QRectF,
+        entries: List[Tuple[int, str, str, str, str, Optional[PlannedPartition]]],
+    ) -> List[Tuple[_SegmentHit, str, str, str]]:
+        if not entries:
+            return []
+        total_w = bar_rect.width()
+        min_widths: List[float] = []
+        for _wb, kind, _p, _s, _t, _part in entries:
+            if kind == "efi":
+                min_widths.append(24.0)
+            elif kind == "tail_stub":
+                min_widths.append(22.0)
+            elif kind == "free_gap":
+                min_widths.append(min(68.0, total_w * 0.12))
+            elif kind == "ventoy":
+                min_widths.append(min(150.0, total_w * 0.28))
+            else:
+                min_widths.append(min(112.0, total_w * 0.16))
+
+        sum_min = sum(min_widths)
+        total_weight = float(sum(max(1, e[0]) for e in entries))
+        raw_widths = [total_w * (max(1, e[0]) / total_weight) for e in entries]
+
+        if sum_min < total_w:
+            adj = [max(mw, rw) for mw, rw in zip(min_widths, raw_widths)]
+            excess = sum(adj) - total_w
+            if excess > 0:
+                flex_indices = [i for i, (a, mw) in enumerate(zip(adj, min_widths)) if a > mw + 0.5]
+                flex_sum = sum(adj[i] - min_widths[i] for i in flex_indices)
+                if flex_sum > 0:
+                    for i in flex_indices:
+                        take = excess * ((adj[i] - min_widths[i]) / flex_sum)
+                        adj[i] -= take
+            widths = adj
+        else:
+            scale = total_w / max(1.0, sum_min)
+            widths = [mw * scale for mw in min_widths]
+
+        out: List[Tuple[_SegmentHit, str, str, str]] = []
+        cur_x = bar_rect.left()
+        for idx, (ent, w) in enumerate(zip(entries, widths)):
+            _wb, kind, prim, sub, tip, part = ent
+            if idx == len(entries) - 1:
+                w = max(1.0, bar_rect.right() - cur_x)
+            seg_rect = QtCore.QRectF(cur_x, bar_rect.top(), w, bar_rect.height())
+            out.append((_SegmentHit(seg_rect, prim, tip, part), kind, prim, sub))
+            cur_x += w
+        return out
+
+    def _build_managed_segments(self, bar_rect: QtCore.QRectF) -> List[Tuple[_SegmentHit, str, str, str]]:
+        info = self._managed
+        if info is None or info.disk.size_bytes <= 0:
+            return []
+        entries: List[Tuple[int, str, str, str, str, Optional[PlannedPartition]]] = []
+        fs_label = info.ventoy_fs or "未知"
+        if info.can_shrink_main:
+            sub = f"{fs_label} · 可压缩 {format_bytes_gb(info.ventoy_shrinkable_bytes)}"
+            tip_extra = f"\n可无损压缩: {format_bytes_gb(info.ventoy_shrinkable_bytes)}"
+        else:
+            sub = f"{fs_label} · 不可缩容"
+            tip_extra = "\n不支持无损缩容"
+        entries.append(
+            (
+                max(info.ventoy_size_bytes, 1),
+                "ventoy",
+                f"Ventoy 主区 · {format_bytes_gb(info.ventoy_size_bytes)}",
+                sub,
+                f"GPT Partition 1 · Ventoy 主区 ({fs_label})\n"
+                f"总容量: {format_bytes_gb(info.ventoy_size_bytes)}\n"
+                f"已用: {format_bytes_gb(info.ventoy_used_bytes)} ({len(info.ventoy_files)} 个文件){tip_extra}",
+                None,
+            )
+        )
+        entries.append(
+            (
+                max(info.vtoyefi_part.size_bytes, 1),
+                "efi",
+                "EF",
+                "32M",
+                "GPT Partition 2 · VTOYEFI (32 MB FAT16 ESP)\n"
+                + ("已隐藏 BOOTAA64.EFI 防抢引导" if info.vtoyefi_arm64_disabled else "Ventoy UEFI 引导核心"),
+                None,
+            )
+        )
+
+        # Merge tail items & free gaps in physical LBA order
+        timeline: List[Tuple[int, str, object]] = []
+        for it in info.tail_items:
+            timeline.append((it.start_lba, "item", it))
+        for g in info.free_gaps:
+            timeline.append((g.start_lba, "gap", g))
+        timeline.sort(key=lambda t: t[0])
+
+        for _lba, tkind, obj in timeline:
+            if tkind == "gap":
+                g = obj
+                adj_note = "（紧邻 VTOYEFI，可回收至主区）" if g.adjacent_to_vtoyefi else "（可直接复用）"
+                entries.append(
+                    (
+                        max(g.size_bytes, 1),
+                        "free_gap",
+                        f"空位 · {format_bytes_gb(g.size_bytes)}",
+                        "未分配",
+                        f"盘尾未分配空位\n容量: {format_bytes_gb(g.size_bytes)}\n{adj_note}",
+                        None,
+                    )
+                )
+            else:
+                it = obj
+                if it.write_mode == TailWriteMode.SPLIT_BOOT_RAW_ISO:
+                    entries.append(
+                        (
+                            64 * 1024 * 1024,
+                            "tail_stub",
+                            "B",
+                            "64M",
+                            f"引导小分区 · {it.display_name}-BOOT\n架构: {it.arch.display_label}",
+                            None,
+                        )
+                    )
+                    iso_bytes = max(1, it.size_bytes - 64 * 1024 * 1024)
+                    entries.append(
+                        (
+                            iso_bytes,
+                            "tail_hatch",
+                            it.display_name,
+                            f"{it.arch.display_label} · 双区",
+                            f"双区原盘镜像 · {it.display_name}\n架构: {it.arch.display_label}\n总容量: {format_bytes_gb(it.size_bytes)}\n分区号: {it.part_indices}",
+                            None,
+                        )
+                    )
+                elif it.write_mode == TailWriteMode.RAW_PARTITION:
+                    entries.append(
+                        (
+                            max(it.size_bytes, 1),
+                            "tail_hatch",
+                            it.display_name,
+                            f"RAW · {format_bytes_gb(it.size_bytes)}",
+                            f"RAW 分区 · {it.display_name}\n容量: {format_bytes_gb(it.size_bytes)}\n分区号: {it.part_indices}",
+                            None,
+                        )
+                    )
+                else:
+                    entries.append(
+                        (
+                            max(it.size_bytes, 1),
+                            "tail_fat",
+                            f"{it.display_name}",
+                            f"{it.arch.display_label} · {format_bytes_gb(it.size_bytes)}",
+                            f"独立分区 · {it.display_name}\n架构: {it.arch.display_label}\n容量: {format_bytes_gb(it.size_bytes)}\n策略: FAT32 ESP\n分区号: {it.part_indices}",
+                            None,
+                        )
+                    )
+
+        return self._layout_entries_to_segments(bar_rect, entries)
+
     def _build_layout_segments(self, bar_rect: QtCore.QRectF) -> List[Tuple[_SegmentHit, str, str, str]]:
         """Return list of (hit, kind, primary_text, sub_text)."""
         plan = self._plan
@@ -93,8 +259,8 @@ class PartitionRulerWidget(QtWidgets.QWidget):
                     max(v_bytes, 1),
                     "ventoy",
                     f"Ventoy 主区 · {format_bytes_gb(v_bytes)}",
-                    f"exFAT · {len(plan.ventoy_images)} 个镜像",
-                    f"GPT Partition 1 · Ventoy 主区\n容量: {format_bytes_gb(v_bytes)}\n镜像数: {len(plan.ventoy_images)}（常规/兆芯 x86）",
+                    f"NTFS · {len(plan.ventoy_images)} 个镜像",
+                    f"GPT Partition 1 · Ventoy 主区 (NTFS)\n容量: {format_bytes_gb(v_bytes)}\n镜像数: {len(plan.ventoy_images)}（常规/兆芯 x86）\n支持后续无损压缩并切分新独立分区",
                     None,
                 )
             )
@@ -146,50 +312,7 @@ class PartitionRulerWidget(QtWidgets.QWidget):
                 tip = f"独立分区 · {tp.name}\n架构: {tp.arch.display_label}\n容量: {format_bytes_gb(tp.size_bytes)}\n策略: 单 FAT32 释放并设为 ESP（Windows 不弹多余盘符）\n点击可修改分区名称"
             entries.append((tp.size_bytes, kind, short_txt, sub, tip, tp))
 
-        # Compute minimum visual widths so narrow partitions (32M VTOYEFI / 64M boot stub) stay readable
-        total_w = bar_rect.width()
-        min_widths: List[float] = []
-        for _wb, kind, _p, _s, _t, _part in entries:
-            if kind == "efi":
-                min_widths.append(24.0)
-            elif kind == "tail_stub":
-                min_widths.append(22.0)
-            elif kind == "ventoy":
-                min_widths.append(min(150.0, total_w * 0.28))
-            else:
-                min_widths.append(min(112.0, total_w * 0.16))
-
-        sum_min = sum(min_widths)
-        total_weight = float(sum(e[0] for e in entries))
-        raw_widths = [total_w * (e[0] / total_weight) for e in entries]
-
-        # Blend proportional widths with minimum readability widths
-        if sum_min < total_w:
-            adj = [max(mw, rw) for mw, rw in zip(min_widths, raw_widths)]
-            excess = sum(adj) - total_w
-            if excess > 0:
-                flex_indices = [i for i, (a, mw) in enumerate(zip(adj, min_widths)) if a > mw + 0.5]
-                flex_sum = sum(adj[i] - min_widths[i] for i in flex_indices)
-                if flex_sum > 0:
-                    for i in flex_indices:
-                        take = excess * ((adj[i] - min_widths[i]) / flex_sum)
-                        adj[i] -= take
-            widths = adj
-        else:
-            scale = total_w / max(1.0, sum_min)
-            widths = [mw * scale for mw in min_widths]
-
-        # Snap last edge precisely
-        out: List[Tuple[_SegmentHit, str, str, str]] = []
-        cur_x = bar_rect.left()
-        for idx, (ent, w) in enumerate(zip(entries, widths)):
-            _wb, kind, prim, sub, tip, part = ent
-            if idx == len(entries) - 1:
-                w = max(1.0, bar_rect.right() - cur_x)
-            seg_rect = QtCore.QRectF(cur_x, bar_rect.top(), w, bar_rect.height())
-            out.append((_SegmentHit(seg_rect, prim, tip, part), kind, prim, sub))
-            cur_x += w
-        return out
+        return self._layout_entries_to_segments(bar_rect, entries)
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
@@ -198,7 +321,10 @@ class PartitionRulerWidget(QtWidgets.QWidget):
         bar_rect = QtCore.QRectF(1.0, 2.0, max(10.0, rect.width() - 2.0), 48.0)
 
         self._hits = []
-        if self._plan is None or self._plan.disk_size_bytes <= 0:
+        is_managed = self._managed is not None
+        if (self._managed is None or self._managed.disk.size_bytes <= 0) and (
+            self._plan is None or self._plan.disk_size_bytes <= 0
+        ):
             painter.setPen(QtGui.QPen(QtGui.QColor(BORDER_HAIRLINE), 1.0, PEN_SOLID))
             painter.setBrush(QtGui.QBrush(QtGui.QColor(BG_CARD), BRUSH_SOLID))
             painter.drawRoundedRect(bar_rect, 3.0, 3.0)
@@ -210,7 +336,7 @@ class PartitionRulerWidget(QtWidgets.QWidget):
             painter.end()
             return
 
-        segs = self._build_layout_segments(bar_rect)
+        segs = self._build_managed_segments(bar_rect) if is_managed else self._build_layout_segments(bar_rect)
         for hit, kind, prim, sub in segs:
             self._hits.append(hit)
             sr = hit.rect
@@ -241,6 +367,11 @@ class PartitionRulerWidget(QtWidgets.QWidget):
                 painter.drawRect(sr)
                 self._draw_diagonal_hatch(painter, sr, QtGui.QColor("#E4E4E7"))
                 text_color = QtGui.QColor(TEXT_PRIMARY)
+            elif kind == "free_gap":
+                painter.setBrush(QtGui.QBrush(QtGui.QColor(BG_CARD), BRUSH_SOLID))
+                painter.setPen(QtGui.QPen(QtGui.QColor(TEXT_MUTED), 1.0, PEN_DASH))
+                painter.drawRect(sr)
+                text_color = QtGui.QColor(TEXT_SECONDARY)
             else:
                 painter.setBrush(QtGui.QBrush(QtGui.QColor(BG_MUTED), BRUSH_SOLID))
                 painter.setPen(QtGui.QPen(QtGui.QColor(BORDER_INK), 1.0, PEN_SOLID))
@@ -280,16 +411,26 @@ class PartitionRulerWidget(QtWidgets.QWidget):
         f_leg.setBold(False)
         painter.setFont(f_leg)
         lx = 2.0
-        legend_items = [
-            (BG_VENTOY_TINT, ACCENT_VENTOY, "Ventoy 主区 (exFAT)", False),
-            (BORDER_INK, BORDER_INK, "VTOYEFI (32M)", False),
-            (BG_MUTED, BORDER_INK, "独立分区 (FAT32 ESP)", False),
-            (BG_CARD, BORDER_INK, "双区原盘直写 (>4GB)", True),
-        ]
-        for fill, border, label, hatch in legend_items:
+        if is_managed and self._managed is not None:
+            fs_lbl = self._managed.ventoy_fs or "未知"
+            legend_items = [
+                (BG_VENTOY_TINT, ACCENT_VENTOY, f"Ventoy 主区 ({fs_lbl})", False, False),
+                (BORDER_INK, BORDER_INK, "VTOYEFI (32M)", False, False),
+                (BG_MUTED, BORDER_INK, "独立分区 (FAT32 ESP)", False, False),
+                (BG_CARD, BORDER_INK, "双区原盘直写 (>4GB)", True, False),
+                (BG_CARD, TEXT_MUTED, "未分配空位", False, True),
+            ]
+        else:
+            legend_items = [
+                (BG_VENTOY_TINT, ACCENT_VENTOY, "Ventoy 主区 (NTFS)", False, False),
+                (BORDER_INK, BORDER_INK, "VTOYEFI (32M)", False, False),
+                (BG_MUTED, BORDER_INK, "独立分区 (FAT32 ESP)", False, False),
+                (BG_CARD, BORDER_INK, "双区原盘直写 (>4GB)", True, False),
+            ]
+        for fill, border, label, hatch, dashed in legend_items:
             sw = QtCore.QRectF(lx, ly - 8, 10, 10)
             painter.setBrush(QtGui.QBrush(QtGui.QColor(fill), BRUSH_SOLID))
-            painter.setPen(QtGui.QPen(QtGui.QColor(border), 1.0, PEN_SOLID))
+            painter.setPen(QtGui.QPen(QtGui.QColor(border), 1.0, PEN_DASH if dashed else PEN_SOLID))
             painter.drawRect(sw)
             if hatch:
                 self._draw_diagonal_hatch(painter, sw, QtGui.QColor("#A1A1AA"))

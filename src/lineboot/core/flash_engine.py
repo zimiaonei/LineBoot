@@ -33,6 +33,7 @@ from lineboot.core.models import (
     CpuArch,
     DiskScanReport,
     IsoInfo,
+    PartitionInfo,
     PlannedPartition,
     TailWriteMode,
     TaskProgress,
@@ -46,7 +47,7 @@ from lineboot.core.ventoy_provider import VentoyBundle
 _COPY_CHUNK = 4 * 1024 * 1024
 
 
-def _copy_file_verified(
+def copy_file_verified(
     src: Path,
     dst: Path,
     progress_cb: Optional[Callable[[int, int], None]] = None,
@@ -71,6 +72,118 @@ def _copy_file_verified(
     if dst.stat().st_size != total:
         raise RuntimeError(f"镜像拷贝校验失败: {dst.name} ({dst.stat().st_size} != {total})")
     return done
+
+
+_copy_file_verified = copy_file_verified
+
+
+def write_planned_tail_partition(
+    backend: DiskBackend,
+    disk_id: str,
+    part_plan: PlannedPartition,
+    used_fat_labels: set,
+    start_lba: Optional[int] = None,
+    enable_boot_logging: bool = True,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    cancel_event=None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[PartitionInfo, Optional[Tuple[int, str, str, str]]]:
+    """Create and populate one planned tail partition; return (created_part, optional_boot_entry)."""
+    iso = part_plan.source_image
+    if iso is None:
+        raise ValueError(f"分区计划缺少源镜像: {part_plan.name}")
+
+    def _log(msg: str) -> None:
+        if log_cb is not None:
+            log_cb(msg)
+
+    boot_entry: Optional[Tuple[int, str, str, str]] = None
+    if part_plan.role == "tail_fat32":
+        created = backend.create_gpt_partition(
+            disk_id, part_plan.size_bytes, GPT_TYPE_BASIC_DATA, part_plan.name, start_lba=start_lba
+        )
+        fat_lbl = make_unique_fat32_label(part_plan.name, used_fat_labels)
+        vol_uuid = backend.format_fat32(disk_id, created.index, fat_lbl)
+        mnt = backend.mount_partition(disk_id, created.index)
+        try:
+            extract_iso_to_dir(
+                iso.path,
+                mnt,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            if iso.efi_in_eltorito or not (mnt / "EFI" / "BOOT").exists():
+                extract_eltorito_efi(iso.path, mnt)
+            patch_grub_cfg_for_fat32(mnt, iso.volume_label, fat_lbl, volume_uuid=vol_uuid)
+            if enable_boot_logging:
+                install_tail_boot_logging(
+                    mnt,
+                    part_plan.name,
+                    part_plan.arch,
+                    TailWriteMode.FAT32_EXTRACT,
+                    iso_volume_label=iso.volume_label,
+                    enable_initrd_overlay=True,
+                )
+        finally:
+            backend.unmount_partition(disk_id, created.index, mnt)
+        backend.set_gpt_partition_type(disk_id, created.index, GPT_TYPE_ESP, part_plan.name)
+        if part_plan.is_boot_entry and part_plan.efi_rel_path:
+            boot_entry = (created.index, part_plan.name, vol_uuid or fat_lbl, part_plan.efi_rel_path)
+        _log(f"[{disk_id}] FAT32 独立分区完成: {part_plan.name} (已设 ESP)")
+        return created, boot_entry
+
+    if part_plan.role == "tail_boot_stub":
+        created = backend.create_gpt_partition(
+            disk_id, part_plan.size_bytes, GPT_TYPE_BASIC_DATA, part_plan.name, start_lba=start_lba
+        )
+        fat_lbl = make_unique_fat32_label(part_plan.name, used_fat_labels)
+        vol_uuid = backend.format_fat32(disk_id, created.index, fat_lbl)
+        mnt = backend.mount_partition(disk_id, created.index)
+        try:
+            extract_iso_to_dir(
+                iso.path,
+                mnt,
+                only_prefixes=["EFI", "efi"],
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            if iso.efi_in_eltorito or not (mnt / "EFI" / "BOOT").exists():
+                extract_eltorito_efi(iso.path, mnt)
+            write_split_boot_stub_grub_cfg(
+                mnt,
+                iso.volume_label,
+                fallback_kernel_path=iso.kernel_hint_path,
+            )
+            if enable_boot_logging:
+                install_tail_boot_logging(
+                    mnt,
+                    part_plan.name,
+                    part_plan.arch,
+                    TailWriteMode.SPLIT_BOOT_RAW_ISO,
+                    iso_volume_label=iso.volume_label,
+                    enable_initrd_overlay=False,
+                    fallback_kernel_path=iso.kernel_hint_path,
+                )
+        finally:
+            backend.unmount_partition(disk_id, created.index, mnt)
+        backend.set_gpt_partition_type(disk_id, created.index, GPT_TYPE_ESP, part_plan.name)
+        if part_plan.is_boot_entry and part_plan.efi_rel_path:
+            boot_entry = (created.index, part_plan.name, vol_uuid or fat_lbl, part_plan.efi_rel_path)
+        _log(f"[{disk_id}] 64MB 引导小分区完成: {part_plan.name}")
+        return created, boot_entry
+
+    if part_plan.role in ("tail_raw_iso", "tail_raw_img"):
+        created = backend.create_gpt_partition(
+            disk_id, part_plan.size_bytes, part_plan.type_guid, part_plan.name, start_lba=start_lba
+        )
+        backend.write_raw_partition(
+            disk_id, created.index, iso.path, progress_cb=progress_cb, cancel_event=cancel_event
+        )
+        backend.set_gpt_partition_type(disk_id, created.index, part_plan.type_guid, part_plan.name)
+        _log(f"[{disk_id}] RAW 分区直写完成: {part_plan.name}")
+        return created, None
+
+    raise ValueError(f"未知的独立分区角色: {part_plan.role}")
 
 
 class MixFlashEngine:
@@ -247,91 +360,19 @@ class MixFlashEngine:
                         t_b,
                     )
 
-                if part_plan.role == "tail_fat32":
-                    created = self.backend.create_gpt_partition(
-                        disk_id, part_plan.size_bytes, GPT_TYPE_BASIC_DATA, part_plan.name
-                    )
-                    fat_lbl = make_unique_fat32_label(part_plan.name, used_fat_labels)
-                    vol_uuid = self.backend.format_fat32(disk_id, created.index, fat_lbl)
-                    mnt = self.backend.mount_partition(disk_id, created.index)
-                    try:
-                        extract_iso_to_dir(
-                            iso.path,
-                            mnt,
-                            progress_cb=_ext_prog,
-                            cancel_event=cancel_event,
-                        )
-                        if iso.efi_in_eltorito or not (mnt / "EFI" / "BOOT").exists():
-                            extract_eltorito_efi(iso.path, mnt)
-                        patch_grub_cfg_for_fat32(mnt, iso.volume_label, fat_lbl, volume_uuid=vol_uuid)
-                        if enable_boot_logging:
-                            install_tail_boot_logging(
-                                mnt,
-                                part_plan.name,
-                                part_plan.arch,
-                                TailWriteMode.FAT32_EXTRACT,
-                                iso_volume_label=iso.volume_label,
-                                enable_initrd_overlay=True,
-                            )
-                    finally:
-                        self.backend.unmount_partition(disk_id, created.index, mnt)
-                    self.backend.set_gpt_partition_type(disk_id, created.index, GPT_TYPE_ESP, part_plan.name)
-                    if part_plan.is_boot_entry and part_plan.efi_rel_path:
-                        boot_entries_by_arch.setdefault(part_plan.arch, []).append(
-                            (created.index, part_plan.name, vol_uuid or fat_lbl, part_plan.efi_rel_path)
-                        )
-                    self._log(log_cb, f"[{disk_id}] FAT32 独立分区完成: {part_plan.name} (已设 ESP)")
-
-                elif part_plan.role == "tail_boot_stub":
-                    created = self.backend.create_gpt_partition(
-                        disk_id, part_plan.size_bytes, GPT_TYPE_BASIC_DATA, part_plan.name
-                    )
-                    fat_lbl = make_unique_fat32_label(part_plan.name, used_fat_labels)
-                    vol_uuid = self.backend.format_fat32(disk_id, created.index, fat_lbl)
-                    mnt = self.backend.mount_partition(disk_id, created.index)
-                    try:
-                        extract_iso_to_dir(
-                            iso.path,
-                            mnt,
-                            only_prefixes=["EFI", "efi"],
-                            progress_cb=_ext_prog,
-                            cancel_event=cancel_event,
-                        )
-                        if iso.efi_in_eltorito or not (mnt / "EFI" / "BOOT").exists():
-                            extract_eltorito_efi(iso.path, mnt)
-                        write_split_boot_stub_grub_cfg(
-                            mnt,
-                            iso.volume_label,
-                            fallback_kernel_path=iso.kernel_hint_path,
-                        )
-                        if enable_boot_logging:
-                            install_tail_boot_logging(
-                                mnt,
-                                part_plan.name,
-                                part_plan.arch,
-                                TailWriteMode.SPLIT_BOOT_RAW_ISO,
-                                iso_volume_label=iso.volume_label,
-                                enable_initrd_overlay=False,
-                                fallback_kernel_path=iso.kernel_hint_path,
-                            )
-                    finally:
-                        self.backend.unmount_partition(disk_id, created.index, mnt)
-                    self.backend.set_gpt_partition_type(disk_id, created.index, GPT_TYPE_ESP, part_plan.name)
-                    if part_plan.is_boot_entry and part_plan.efi_rel_path:
-                        boot_entries_by_arch.setdefault(part_plan.arch, []).append(
-                            (created.index, part_plan.name, vol_uuid or fat_lbl, part_plan.efi_rel_path)
-                        )
-                    self._log(log_cb, f"[{disk_id}] 64MB 引导小分区完成: {part_plan.name}")
-
-                elif part_plan.role in ("tail_raw_iso", "tail_raw_img"):
-                    created = self.backend.create_gpt_partition(
-                        disk_id, part_plan.size_bytes, part_plan.type_guid, part_plan.name
-                    )
-                    self.backend.write_raw_partition(
-                        disk_id, created.index, iso.path, cancel_event=cancel_event
-                    )
-                    self.backend.set_gpt_partition_type(disk_id, created.index, part_plan.type_guid, part_plan.name)
-                    self._log(log_cb, f"[{disk_id}] RAW 分区直写完成: {part_plan.name}")
+                _created, entry = write_planned_tail_partition(
+                    self.backend,
+                    disk_id,
+                    part_plan,
+                    used_fat_labels,
+                    start_lba=None,
+                    enable_boot_logging=enable_boot_logging,
+                    progress_cb=_ext_prog,
+                    cancel_event=cancel_event,
+                    log_cb=log_cb,
+                )
+                if entry is not None:
+                    boot_entries_by_arch.setdefault(part_plan.arch, []).append(entry)
 
             # 4. Inject same-arch chainload entries into first ESP of each group
             for arch, entries in boot_entries_by_arch.items():

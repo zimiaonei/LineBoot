@@ -271,3 +271,62 @@ class UsbDiagReport:
     summary_severity: str
     summary_title: str
     summary_advice: List[str] = field(default_factory=list)
+
+
+@dataclass
+class FreeGap:
+    start_lba: int
+    sector_count: int
+    size_bytes: int
+    adjacent_to_vtoyefi: bool
+
+
+@dataclass
+class ManagedTailItem:
+    item_id: str
+    display_name: str
+    write_mode: TailWriteMode
+    arch: CpuArch
+    part_indices: List[int]
+    start_lba: int
+    end_lba: int
+    size_bytes: int
+    boot_part_index: Optional[int] = None
+    efi_rel_path: Optional[str] = None
+    volume_token: Optional[str] = None
+
+
+@dataclass
+class ManagedVentoyFile:
+    rel_path: str
+    filename: str
+    size_bytes: int
+
+
+@dataclass
+class ManagedDiskInfo:
+    disk: DiskInfo
+    ventoy_fs: str
+    ventoy_size_bytes: int
+    ventoy_used_bytes: int
+    ventoy_min_shrink_bytes: int
+    ventoy_shrinkable_bytes: int
+    can_shrink_main: bool
+    vtoyefi_part: PartitionInfo
+    vtoyefi_arm64_disabled: bool
+    ventoy_files: List[ManagedVentoyFile]
+    tail_items: List[ManagedTailItem]
+    free_gaps: List[FreeGap]
+    adjacent_gap_bytes: int
+    total_free_gap_bytes: int
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class IncrementalPlacementPlan:
+    strategy: str  # "ventoy_copy" | "reuse_gap" | "shrink_ntfs" | "insufficient"
+    target_start_lba: int
+    required_bytes: int
+    shrink_bytes: int
+    shortfall_bytes: int
+    reason: str

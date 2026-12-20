@@ -20,18 +20,18 @@
   - **Windows**：PyInstaller 打包内嵌 `PySide6` + UAC 管理员清单，绿色便携运行。
   - **Linux（银河麒麟 V10 / 统信 UOS / Ubuntu / Debian）**：直接复用系统源自带的 `python3-pyqt5`（解决龙芯 `loongarch64` 无 PySide6 官方轮子问题），同时支持已装 `PySide6` 的新版发行版。
 - **Linux 多架构 Ventoy 写入策略**：
-  - `x86_64` / `aarch64` / `mips64el` 宿主机：调用官方 `Ventoy2Disk.sh -I -g -r <MB>`。
-  - **`loongarch64`（龙芯 3A5000+）宿主机**：因官方 `Ventoy2Disk.sh` 暂无 `loongarch64` 辅助二进制，自动切换至 **纯 Python + 系统工具（`sgdisk`/`parted` + `mkfs.exfat`/`ntfs` + Python `lzma`）原生 Ventoy GPT 构建器（`ventoy_native.py`）**，直接解析官方 Ventoy 压缩包里的 `boot.img`、`core.img.xz`、`ventoy.disk.img.xz` 写入完全一致的 GPT 布局。
+  - `x86_64` / `aarch64` / `mips64el` 宿主机：调用官方 `Ventoy2Disk.sh -I -g -r <MB>`（完成后将主区格式化为 4 KiB 簇 `NTFS`，缺 `mkfs.ntfs` 时回退 `exFAT`/`FAT32`）。
+  - **`loongarch64`（龙芯 3A5000+）宿主机**：因官方 `Ventoy2Disk.sh` 暂无 `loongarch64` 辅助二进制，自动切换至 **纯 Python + 系统工具（`sgdisk`/`parted` + `mkfs.ntfs`/`exfat` + Python `lzma`）原生 Ventoy GPT 构建器（`ventoy_native.py`）**，直接解析官方 Ventoy 压缩包里的 `boot.img`、`core.img.xz`、`ventoy.disk.img.xz` 写入完全一致的 GPT 布局。
 - **Ventoy 核心包离线优先**：① 程序同级 `vendor/ventoy/` 内置目录；② 设置中指定本地离线 Ventoy `.zip` / `.tar.gz` / 解压目录；③（联网可选）一键拉取官方 Release 并做 SHA-256 校验缓存。
 - **多平台打包交付**：
   - **Windows**：`packaging/windows/` 一键生成绿色便携目录（内含 UAC 清单与 Ventoy 放置规范）。
-  - **Linux**：`packaging/linux/build_deb.py` 生成 **`Architecture: all` 跨架构通用 `.deb` 包**（内嵌纯 Python `pycdlib`，不依赖外网 pip；`Depends: python3 (>= 3.8), python3-pyqt5 | python3-pyside6, parted, dosfstools, policykit-1`），同一份 `.deb` 直接安装运行在 **x86_64、华为麒麟/鲲鹏 ARM64、龙芯 3A5000+ LoongArch64** 桌面系统上，配齐 `.desktop` 与 `pkexec` 提权策略。
+  - **Linux**：`packaging/linux/build_deb.py` 生成 **`Architecture: all` 跨架构通用 `.deb` 包**（内嵌纯 Python `pycdlib`，不依赖外网 pip；`Depends: python3 (>= 3.8), python3-pyqt5 | python3-pyside6, parted, dosfstools, ntfs-3g, policykit-1`），同一份 `.deb` 直接安装运行在 **x86_64、华为麒麟/鲲鹏 ARM64、龙芯 3A5000+ LoongArch64** 桌面系统上，配齐 `.desktop` 与 `pkexec` 提权策略。
 
 ## 3. GPT 分区布局与国产/龙芯引导设计
 
 ```text
 LBA 0..2047       | Protective MBR + Primary GPT + Ventoy core.img (1 MiB)
-Partition 1       | [Ventoy 主区]     exFAT  | 占满剩余空间（存常规系统与兆芯 x86 ISO）
+Partition 1       | [Ventoy 主区]     NTFS   | 占满剩余空间（存常规系统与兆芯 x86 ISO；支持无损缩容扩容）
 Partition 2       | [VTOYEFI]        FAT16  | 32 MiB ESP（Ventoy UEFI 引导）
 Partition 3..N    | [末尾独立分区群]  自动切分 | 位于 Ventoy 保留空间内，依次放龙芯/华为麒麟镜像
 Tail 33 Sectors   | Backup GPT Header & Table
@@ -72,6 +72,14 @@ Tail 33 Sectors   | Backup GPT Header & Table
 - **第 1 层（GRUB2 阶段）**：末尾 FAT32 / 64MB 引导小分区预分配 1024 字节 `EFI/BOOT/lineboot.env`，通过 `save_env` 自动记录 `grub_entered`、`searching_iso`、`err_iso_not_found`、`loading_kernel`、`err_kernel_failed`、`err_initrd_failed`、`kernel_handed_off` 等状态与 `$grub_cpu`/`$grub_platform`，并保留 `.orig` 与 `[LineBoot] 纯净原版引导` 兜底菜单项。
 - **第 2 层（Initramfs/内核阶段）**：在策略 1（FAT32 释放）中附加纯 Python `newc` CPIO+gzip 叠加包 `/EFI/BOOT/lb-diag.cpio.gz`（含 `initramfs-tools` `scripts/panic/99lineboot_log` 与 `dracut` emergency hook），进不去系统触发 panic/emergency 时自动挂载 U 盘 `Ventoy` 主区或末尾 ESP 写入 `LINEBOOT_LOGS/boot_error_*.log`（含 `uname -a`、`/proc/cmdline`、`/proc/partitions`、`blkid`、`dmesg` 末尾 200 行、`casper.log` / `rdsosreport.txt`）。
 - **第 3 层（LineBoot「故障诊断」页）**：插回电脑后自动读取 Ventoy 主区与末尾隐藏 ESP 分区中的 `lineboot.env` 与 `.log`，智能识别常见故障特征（含 `never_booted` 的 Stage 0 Secure Boot / 接口 / 架构提示）并支持一键导出 `.txt` 报告和清空旧日志。
+
+### 4.5 模式四：「U盘管理」无损 NTFS 缩容切分与增量维护
+- **默认 NTFS 主区**：Windows 下 `Ventoy2Disk.exe` 传入 `/FS:NTFS`（并校验必要时重格为 4 KiB 簇 NTFS）；Linux 下原生构建与 `Ventoy2Disk.sh` 完成后统一使用 `mkfs.ntfs -Q -c 4096 -L Ventoy`。
+- **增量追加新镜像（不格式化）**：
+  - 常规 x86 镜像直接校验拷贝至 Ventoy 主区；
+  - 末尾独立分区镜像优先**最佳适应复用盘尾已有空位**；无足够空位时（NTFS 且 `VTOYEFI` 紧邻主区），自动读取并校验完整 32 MiB `VTOYEFI` → 无损压缩 `NTFS` 主区（Windows 走 `Get-PartitionSupportedSize` + `Resize-Partition`，Linux 走 `ntfsresize --info / --no-action / --size`）→ 将 `VTOYEFI` 紧贴新主区末尾左移写入（非重叠时先写数据并刷盘再改 GPT 表项，并清零旧偏移前 64 KiB）→ 在腾出的连续空位内按 1 MiB 对齐创建并写入新独立分区（支持 FAT32 释放、>4 GiB 双区原盘与 RAW `.img`）。
+- **单项删除与空间回收**：支持单独删除主区文件或末尾独立分区项（双区 `BOOT + ISO` 自动成对删除），变更后自动重算同架构首个 ESP 的 `grub.cfg` 链式跳转菜单及 `VTOYEFI/BOOTAA64.EFI` 防抢引导状态；当 `VTOYEFI` 后出现相邻空位时支持一键右移 `VTOYEFI` 并无损扩容 `NTFS` 主区回收空间。
+- **旧版 `exFAT` 兼容保护**：检测到老版 `exFAT` 主区时明确提示不支持无损缩容，仍允许主区增删 ISO、删除末尾分区与复用已有盘尾空位。
 
 ## 5. 极简线条风视觉规范
 - 画布 `#FAFAFA`，卡片 `#FFFFFF`，结构线 `1px solid #D4D4D8`，强调/选中边框 `1.5px solid #111111`，微圆角 `4px`，无阴影无渐变。

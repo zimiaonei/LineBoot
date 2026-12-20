@@ -124,6 +124,21 @@ def test_ui_smoke_and_capture_screenshots(tmp_path: Path) -> None:
     assert "live file system" in win.diag_panel.summary_title.text()
     win.grab().save(str(screenshot_dir / "ui_diag_tab.png"))
 
+    # Manage tab smoke (stack index 3, backward-compatible with Clone=1 / Diag=2)
+    win.switch_tab(3)
+    m_idx = win.manage_panel.disk_combo.findData("usb2")
+    assert m_idx > 0
+    win.manage_panel.disk_combo.setCurrentIndex(m_idx)
+    app.processEvents()
+    assert win._managed_info is not None
+    assert win._managed_info.can_shrink_main is True
+    extra_la = make_kylin_loongarch_iso(tmp_path / "Kylin-V10-LA64-New.iso", volume_id="Kylin-LA64-NEW")
+    win.manage_panel.add_image_paths([extra_la])
+    app.processEvents()
+    assert win.manage_panel.plan_hint_lbl.isVisible() is True
+    assert win.primary_btn.isEnabled() is True
+    win.grab().save(str(screenshot_dir / "ui_manage_tab.png"))
+
     # SettingsDialog smoke
     sdlg = SettingsDialog(win.config, parent=win)
     sdlg.workers_spin.setValue(6)
@@ -135,3 +150,4 @@ def test_ui_smoke_and_capture_screenshots(tmp_path: Path) -> None:
     assert (screenshot_dir / "ui_backup_dialog.png").exists()
     assert (screenshot_dir / "ui_clone_tab.png").exists()
     assert (screenshot_dir / "ui_diag_tab.png").exists()
+    assert (screenshot_dir / "ui_manage_tab.png").exists()

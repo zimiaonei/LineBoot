@@ -90,6 +90,8 @@ CHECK_CHECKED = _enum(Qt, "CheckState", "Checked")
 CHECK_UNCHECKED = _enum(Qt, "CheckState", "Unchecked")
 MSG_WARNING = _enum(QtWidgets.QMessageBox, "Icon", "Warning")
 MSG_INFO = _enum(QtWidgets.QMessageBox, "Icon", "Information")
+MSG_YES = _enum(QtWidgets.QMessageBox, "StandardButton", "Yes")
+MSG_NO = _enum(QtWidgets.QMessageBox, "StandardButton", "No")
 
 
 def enable_high_dpi() -> None:

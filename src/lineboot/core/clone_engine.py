@@ -11,6 +11,7 @@ from lineboot.core.backup_manager import (
     execute_verified_backup,
     scan_disk_data,
 )
+from lineboot.core.iso_inspector import GPT_TYPE_ESP
 from lineboot.core.models import (
     BackupDecision,
     BackupReceipt,
@@ -35,7 +36,12 @@ def inspect_master_disk(backend: DiskBackend, master_disk_id: str) -> MasterDisk
     if 1 not in parts_by_idx or 2 not in parts_by_idx:
         raise ValueError("所选母盘不是有效的 Ventoy GPT 启动盘（缺少分区 1 或分区 2 VTOYEFI）")
     p2 = parts_by_idx[2]
-    if p2.label.upper() != "VTOYEFI" and p2.name.upper() != "VTOYEFI":
+    is_vtoyefi = (
+        p2.label.upper() == "VTOYEFI"
+        or p2.name.upper() == "VTOYEFI"
+        or (p2.size_bytes == VTOYEFI_BYTES and p2.type_guid.upper() == GPT_TYPE_ESP.upper())
+    )
+    if not is_vtoyefi:
         raise ValueError("所选母盘分区 2 不是 VTOYEFI，无法识别为母盘")
 
     ventoy_files: List[str] = []
@@ -58,7 +64,7 @@ def inspect_master_disk(backend: DiskBackend, master_disk_id: str) -> MasterDisk
     finally:
         backend.unmount_partition(master_disk_id, 1, v_mnt)
 
-    tail_parts = sorted([p for p in disk.partitions if p.index >= 3], key=lambda x: x.index)
+    tail_parts = sorted([p for p in disk.partitions if p.index >= 3], key=lambda x: (x.start_lba, x.index))
     tail_total = sum(p.size_bytes for p in tail_parts)
     tail_reserve_mb = (tail_total + 4 * ALIGN_1MIB) // ALIGN_1MIB if tail_parts else 0
     min_target_bytes = (

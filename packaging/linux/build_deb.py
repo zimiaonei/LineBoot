@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 PACKAGE = "lineboot"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 ARCH = "all"
 
 
@@ -273,7 +273,7 @@ def build_deb_with_info(project_root: Path, out_dir: Path) -> Tuple[Path, Option
         f"Architecture: {ARCH}\n"
         f"Installed-Size: {installed_kb}\n"
         "Maintainer: LineBoot Team <dev@lineboot.local>\n"
-        "Depends: python3 (>= 3.8), python3-pyqt5 | python3-pyside6, parted, dosfstools, policykit-1\n"
+        "Depends: python3 (>= 3.8), python3-pyqt5 | python3-pyside6, parted, dosfstools, ntfs-3g, policykit-1\n"
         "Recommends: gdisk, exfatprogs | exfat-utils\n"
         "Description: Minimalist GPT Ventoy + multi-partition USB creator and batch cloner\n"
         " Cross-arch package supporting x86_64, ARM64 (Huawei Kirin/Kunpeng/Phytium),\n"

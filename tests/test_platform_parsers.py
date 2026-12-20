@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import ctypes
+import importlib.util
 import io
 import json
 import os
+import tarfile
 from ctypes import wintypes
+from pathlib import Path
 import pytest
 
 from lineboot.core.fat_reader import format_fat32_stream
@@ -14,14 +17,17 @@ from lineboot.core.platform.linux import (
     build_partition_create_cmd,
     parse_lsblk_backup_volumes,
     parse_lsblk_usb_disks,
+    parse_ntfsresize_min_bytes,
 )
 from lineboot.core.platform.windows import (
     PARTITION_INFORMATION_EX,
     WindowsDiskBackend,
     _get_kernel32,
     _parse_fat32_volume_uuid,
+    build_ventoy_win_cli_args,
     parse_windows_backup_volumes_json,
     parse_windows_disks_json,
+    parse_windows_supported_size_json,
 )
 
 
@@ -166,3 +172,62 @@ def test_parse_fat32_volume_uuid_matches_format_fat32_stream() -> None:
     vbr = buf.read(512)
     assert _parse_fat32_volume_uuid(vbr) == expected_uuid
     assert _parse_fat32_volume_uuid(b"\x00" * 512) is None
+
+
+def test_parse_ntfsresize_and_win_supported_size_and_cli_args() -> None:
+    sample = (
+        "ntfsresize v2021.8.22 (libntfs-3g)\n"
+        "Device name        : /dev/sdb1\n"
+        "Current volume size: 60000000000 bytes (60000 MB)\n"
+        "You might resize at 1234567890 bytes or 1235 MB (freeing 58765 MB).\n"
+    )
+    assert parse_ntfsresize_min_bytes(sample) == 1234567890
+    assert parse_ntfsresize_min_bytes("no resize hint") is None
+
+    sz_min, sz_max = parse_windows_supported_size_json(
+        json.dumps({"SizeMin": 5368709120, "SizeMax": 60000000000})
+    )
+    assert sz_min == 5368709120
+    assert sz_max == 60000000000
+
+    args = build_ventoy_win_cli_args(Path("Ventoy2Disk.exe"), 3, 4096, fs="NTFS")
+    assert args == [
+        "Ventoy2Disk.exe",
+        "VTOYCLI",
+        "/I",
+        "/PhyDrive:3",
+        "/GPT",
+        "/FS:NTFS",
+        "/R:4096",
+    ]
+
+
+def test_build_deb_control_includes_ntfs_3g(tmp_path: Path) -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    build_deb_py = project_root / "packaging" / "linux" / "build_deb.py"
+    spec = importlib.util.spec_from_file_location("lineboot_build_deb_ntfs", str(build_deb_py))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    deb_path = mod.build_deb(project_root, tmp_path / "dist")
+    raw = deb_path.read_bytes()
+    assert raw.startswith(b"!<arch>\n")
+    # Locate control.tar.gz inside ar archive
+    pos = 8
+    control_gz = None
+    while pos + 60 <= len(raw):
+        hdr = raw[pos : pos + 60].decode("ascii")
+        name = hdr[:16].strip()
+        size = int(hdr[48:58].strip())
+        pos += 60
+        data = raw[pos : pos + size]
+        pos += size + (size % 2)
+        if name == "control.tar.gz":
+            control_gz = data
+            break
+    assert control_gz is not None
+    with tarfile.open(fileobj=io.BytesIO(control_gz), mode="r:gz") as tf:
+        fobj = tf.extractfile("./control")
+        assert fobj is not None
+        ctrl = fobj.read().decode("utf-8")
+    assert "ntfs-3g" in ctrl
