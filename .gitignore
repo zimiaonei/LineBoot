@@ -1,0 +1,29 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Build & packaging outputs
+build/
+dist/
+
+# Offline vendor binaries
+vendor/ventoy/
+
+# Large disk/image files outside tests/fixtures
+*.iso
+*.img
+!tests/fixtures/*.iso
+!tests/fixtures/*.img
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

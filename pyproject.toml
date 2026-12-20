@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lineboot"
+version = "0.1.0"
+description = "Minimalist line-art cross-platform GPT Ventoy + multi-tail-partition USB creator and batch cloner"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "pycdlib>=1.14.0",
+]
+
+[project.optional-dependencies]
+gui = [
+    "PySide6>=6.5",
+]
+dev = [
+    "pytest>=7.4",
+    "pyinstaller>=6.0",
+]
+
+[project.scripts]
+lineboot = "lineboot.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
