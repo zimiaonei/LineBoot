@@ -20,10 +20,6 @@ from tests.fixtures.iso_factory import (
     make_zhaoxin_linux_x64_iso,
 )
 
-_SCREENSHOT_DIR = Path(
-    r"C:\Users\21517\.gemini\antigravity\brain\69e64695-14cb-401d-8189-213f1b5820c8\scratch"
-)
-
 
 def _get_app() -> QtWidgets.QApplication:
     app = QtWidgets.QApplication.instance()
@@ -67,8 +63,10 @@ def test_ui_smoke_and_capture_screenshots(tmp_path: Path) -> None:
     assert win.plan_hint_lbl.isVisible() is True
 
     # Save Mix-Flash tab screenshot
-    _SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
-    win.grab().save(str(_SCREENSHOT_DIR / "ui_mix_flash.png"))
+    env_shot = os.environ.get("LINEBOOT_SCREENSHOT_DIR", "").strip()
+    screenshot_dir = Path(env_shot) if env_shot else (tmp_path / "screenshots")
+    screenshot_dir.mkdir(parents=True, exist_ok=True)
+    win.grab().save(str(screenshot_dir / "ui_mix_flash.png"))
 
     # BackupDialog checks (Option C confirm gate)
     reports = [scan_disk_data(backend, d) for d in backend.list_usb_disks()]
@@ -78,7 +76,7 @@ def test_ui_smoke_and_capture_screenshots(tmp_path: Path) -> None:
     app.processEvents()
     assert dlg.radio_auto.isChecked() is True
     assert dlg.ok_btn.isEnabled() is True
-    dlg.grab().save(str(_SCREENSHOT_DIR / "ui_backup_dialog.png"))
+    dlg.grab().save(str(screenshot_dir / "ui_backup_dialog.png"))
 
     dlg.radio_skip.setChecked(True)
     app.processEvents()
@@ -104,7 +102,7 @@ def test_ui_smoke_and_capture_screenshots(tmp_path: Path) -> None:
     win.clone_panel.master_combo.setCurrentIndex(idx)
     app.processEvents()
     assert win._master_summary is not None
-    win.grab().save(str(_SCREENSHOT_DIR / "ui_clone_tab.png"))
+    win.grab().save(str(screenshot_dir / "ui_clone_tab.png"))
 
     # SettingsDialog smoke
     sdlg = SettingsDialog(win.config, parent=win)
@@ -113,6 +111,6 @@ def test_ui_smoke_and_capture_screenshots(tmp_path: Path) -> None:
     assert sdlg.get_config()["max_workers"] == 6
 
     win.close()
-    assert (_SCREENSHOT_DIR / "ui_mix_flash.png").exists()
-    assert (_SCREENSHOT_DIR / "ui_backup_dialog.png").exists()
-    assert (_SCREENSHOT_DIR / "ui_clone_tab.png").exists()
+    assert (screenshot_dir / "ui_mix_flash.png").exists()
+    assert (screenshot_dir / "ui_backup_dialog.png").exists()
+    assert (screenshot_dir / "ui_clone_tab.png").exists()

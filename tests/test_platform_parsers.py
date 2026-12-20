@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
+from ctypes import wintypes
 import pytest
 
 from lineboot.core.models import DiskInfo
@@ -13,6 +15,8 @@ from lineboot.core.platform.linux import (
 )
 from lineboot.core.platform.windows import (
     PARTITION_INFORMATION_EX,
+    WindowsDiskBackend,
+    _get_kernel32,
     parse_windows_backup_volumes_json,
     parse_windows_disks_json,
 )
@@ -136,3 +140,17 @@ def test_build_partition_create_cmd_sgdisk_and_parted_fallback() -> None:
     )
     assert cmd_pt[0] == "parted"
     assert "1024MiB" in cmd_pt and "5120MiB" in cmd_pt
+
+
+def test_windows_kernel32_prototypes_and_ventoy_lock() -> None:
+    assert hasattr(WindowsDiskBackend, "_ventoy_cli_lock")
+    assert callable(getattr(WindowsDiskBackend._ventoy_cli_lock, "acquire", None))
+    if os.name == "nt":
+        k32 = _get_kernel32()
+        assert k32.CreateFileW.restype == wintypes.HANDLE
+        assert k32.CloseHandle.restype == wintypes.BOOL
+        assert k32.DeviceIoControl.restype == wintypes.BOOL
+        assert k32.ReadFile.restype == wintypes.BOOL
+        assert k32.WriteFile.restype == wintypes.BOOL
+        assert k32.SetFilePointerEx.restype == wintypes.BOOL
+        assert k32.FlushFileBuffers.restype == wintypes.BOOL

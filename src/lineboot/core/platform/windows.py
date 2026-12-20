@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -23,7 +24,6 @@ from lineboot.core.ventoy_native import (
     GPT_RESERVED_SECTORS,
     SECTOR_SIZE,
     guid_str_to_mixed_endian_bytes,
-    mixed_endian_bytes_to_guid_str,
 )
 from lineboot.core.ventoy_provider import VentoyBundle
 
@@ -41,6 +41,65 @@ FSCTL_UNLOCK_VOLUME = 0x0009001C
 FSCTL_DISMOUNT_VOLUME = 0x00090020
 PARTITION_STYLE_GPT = 1
 _CHUNK_SIZE = 4 * 1024 * 1024
+_KERNEL32_CACHE = None
+
+
+def _get_kernel32():
+    """Return a WinDLL('kernel32', use_last_error=True) instance with exact 64-bit prototypes."""
+    global _KERNEL32_CACHE
+    if _KERNEL32_CACHE is not None:
+        return _KERNEL32_CACHE
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.SetFilePointerEx.restype = wintypes.BOOL
+    k32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_longlong,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    k32.ReadFile.restype = wintypes.BOOL
+    k32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    k32.WriteFile.restype = wintypes.BOOL
+    k32.WriteFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    k32.DeviceIoControl.restype = wintypes.BOOL
+    k32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    k32.FlushFileBuffers.restype = wintypes.BOOL
+    k32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    _KERNEL32_CACHE = k32
+    return k32
 
 
 class _WinGUID(ctypes.Structure):
@@ -270,6 +329,8 @@ def _disk_num_from_id(disk_id: str) -> int:
 class WindowsDiskBackend(DiskBackend):
     """Real Windows disk backend using CIM queries, Ventoy2Disk CLI, and Win32 IOCTLs."""
 
+    _ventoy_cli_lock = threading.Lock()
+
     def is_elevated(self) -> bool:
         try:
             return bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -308,8 +369,9 @@ class WindowsDiskBackend(DiskBackend):
         return parse_windows_backup_volumes_json(out, os_drive=os_drive)
 
     def _open_disk_handle(self, disk_num: int, write: bool = False):
+        k32 = _get_kernel32()
         access = GENERIC_READ | (GENERIC_WRITE if write else 0)
-        handle = ctypes.windll.kernel32.CreateFileW(
+        handle = k32.CreateFileW(
             rf"\\.\PhysicalDrive{disk_num}",
             access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -318,28 +380,65 @@ class WindowsDiskBackend(DiskBackend):
             0,
             None,
         )
-        if handle == wintypes.HANDLE(-1).value or handle == -1:
-            err = ctypes.GetLastError()
+        invalid_handle = wintypes.HANDLE(-1).value
+        if handle is None or handle == invalid_handle or handle == -1:
+            err = ctypes.get_last_error()
             raise DiskOperationError(f"无法打开物理盘 {disk_num} (Win32 Error {err})，请确认已以管理员权限运行")
         return handle
+
+    @contextmanager
+    def _lock_and_dismount_disk_volumes(self, disk: DiskInfo):
+        k32 = _get_kernel32()
+        invalid_handle = wintypes.HANDLE(-1).value
+        locked_handles: List[Tuple[str, object]] = []
+        try:
+            for part in disk.partitions:
+                if not part.mountpoint:
+                    continue
+                dl = str(part.mountpoint).strip().rstrip(":\\")
+                if len(dl) != 1 or not dl.isalpha():
+                    continue
+                vol_path = rf"\\.\{dl.upper()}:"
+                vh = k32.CreateFileW(
+                    vol_path,
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    0,
+                    None,
+                )
+                if vh is None or vh == invalid_handle or vh == -1:
+                    continue
+                ret = wintypes.DWORD(0)
+                k32.DeviceIoControl(vh, FSCTL_LOCK_VOLUME, None, 0, None, 0, ctypes.byref(ret), None)
+                k32.DeviceIoControl(vh, FSCTL_DISMOUNT_VOLUME, None, 0, None, 0, ctypes.byref(ret), None)
+                locked_handles.append((vol_path, vh))
+            yield
+        finally:
+            for _vol_path, vh in locked_handles:
+                ret = wintypes.DWORD(0)
+                k32.DeviceIoControl(vh, FSCTL_UNLOCK_VOLUME, None, 0, None, 0, ctypes.byref(ret), None)
+                k32.CloseHandle(vh)
 
     def read_partition_header(
         self, disk_id: str, partition: PartitionInfo, num_bytes: int = 4096
     ) -> bytes:
+        k32 = _get_kernel32()
         disk_num = _disk_num_from_id(disk_id)
         aligned_len = ((num_bytes + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
         handle = self._open_disk_handle(disk_num, write=False)
         try:
             offset = ctypes.c_longlong(partition.start_lba * SECTOR_SIZE)
-            ctypes.windll.kernel32.SetFilePointerEx(handle, offset, None, 0)
+            k32.SetFilePointerEx(handle, offset, None, 0)
             buf = ctypes.create_string_buffer(aligned_len)
             read_n = wintypes.DWORD(0)
-            ok = ctypes.windll.kernel32.ReadFile(handle, buf, aligned_len, ctypes.byref(read_n), None)
+            ok = k32.ReadFile(handle, buf, aligned_len, ctypes.byref(read_n), None)
             if not ok:
                 return b""
             return buf.raw[:num_bytes]
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            k32.CloseHandle(handle)
 
     def install_ventoy_gpt(
         self,
@@ -357,37 +456,39 @@ class WindowsDiskBackend(DiskBackend):
         cli_exe = bundle.root_dir / "Ventoy2Disk.exe"
         done_file = bundle.root_dir / "cli_done.txt"
         log_file = bundle.root_dir / "cli_log.txt"
-        if done_file.exists():
-            done_file.unlink()
-        if log_file.exists():
-            log_file.unlink()
 
-        cmd = [
-            str(cli_exe),
-            "VTOYCLI",
-            "/I",
-            f"/PhyDrive:{disk_num}",
-            "/GPT",
-            f"/R:{int(max(0, reserve_mb))}",
-        ]
-        if progress_cb:
-            progress_cb(0.1, "正在调用 Ventoy2Disk 初始化 GPT")
-        proc = subprocess.Popen(cmd, cwd=str(bundle.root_dir))
-        timeout_s = 180
-        start = time.time()
-        while time.time() - start < timeout_s:
+        with self._ventoy_cli_lock:
             if done_file.exists():
-                break
-            if proc.poll() is not None and done_file.exists():
-                break
-            time.sleep(0.5)
-        if not done_file.exists():
-            proc.terminate()
-            raise DiskOperationError("Ventoy2Disk.exe CLI 超时未返回结果")
-        result_txt = done_file.read_text(encoding="utf-8", errors="ignore").strip()
-        if result_txt != "0":
-            detail = log_file.read_text(encoding="utf-8", errors="ignore")[-400:] if log_file.exists() else ""
-            raise DiskOperationError(f"Ventoy 安装失败 (cli_done={result_txt}): {detail}")
+                done_file.unlink()
+            if log_file.exists():
+                log_file.unlink()
+
+            cmd = [
+                str(cli_exe),
+                "VTOYCLI",
+                "/I",
+                f"/PhyDrive:{disk_num}",
+                "/GPT",
+                f"/R:{int(max(0, reserve_mb))}",
+            ]
+            if progress_cb:
+                progress_cb(0.1, "正在调用 Ventoy2Disk 初始化 GPT")
+            proc = subprocess.Popen(cmd, cwd=str(bundle.root_dir))
+            timeout_s = 180
+            start = time.time()
+            while time.time() - start < timeout_s:
+                if done_file.exists():
+                    break
+                if proc.poll() is not None and done_file.exists():
+                    break
+                time.sleep(0.5)
+            if not done_file.exists():
+                proc.terminate()
+                raise DiskOperationError("Ventoy2Disk.exe CLI 超时未返回结果")
+            result_txt = done_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if result_txt != "0":
+                detail = log_file.read_text(encoding="utf-8", errors="ignore")[-400:] if log_file.exists() else ""
+                raise DiskOperationError(f"Ventoy 安装失败 (cli_done={result_txt}): {detail}")
         if progress_cb:
             progress_cb(1.0, "Ventoy GPT 安装完成")
 
@@ -422,14 +523,15 @@ class WindowsDiskBackend(DiskBackend):
             self.unmount_partition(disk_id, 2, mp)
 
     def _get_drive_layout_buffer(self, handle) -> Tuple[ctypes.Array, DRIVE_LAYOUT_HEADER_EX, List[PARTITION_INFORMATION_EX]]:
+        k32 = _get_kernel32()
         buf_size = ctypes.sizeof(DRIVE_LAYOUT_HEADER_EX) + 128 * ctypes.sizeof(PARTITION_INFORMATION_EX)
         buf = ctypes.create_string_buffer(buf_size)
         ret = wintypes.DWORD(0)
-        ok = ctypes.windll.kernel32.DeviceIoControl(
+        ok = k32.DeviceIoControl(
             handle, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, None, 0, buf, buf_size, ctypes.byref(ret), None
         )
         if not ok:
-            raise DiskOperationError(f"IOCTL_DISK_GET_DRIVE_LAYOUT_EX 失败 ({ctypes.GetLastError()})")
+            raise DiskOperationError(f"IOCTL_DISK_GET_DRIVE_LAYOUT_EX 失败 ({ctypes.get_last_error()})")
         hdr = DRIVE_LAYOUT_HEADER_EX.from_buffer_copy(buf, 0)
         base = ctypes.sizeof(DRIVE_LAYOUT_HEADER_EX)
         psize = ctypes.sizeof(PARTITION_INFORMATION_EX)
@@ -441,6 +543,7 @@ class WindowsDiskBackend(DiskBackend):
         return buf, hdr, entries
 
     def _write_drive_layout(self, handle, hdr: DRIVE_LAYOUT_HEADER_EX, entries: List[PARTITION_INFORMATION_EX]) -> None:
+        k32 = _get_kernel32()
         hdr.PartitionStyle = PARTITION_STYLE_GPT
         hdr.PartitionCount = len(entries)
         base = ctypes.sizeof(DRIVE_LAYOUT_HEADER_EX)
@@ -451,18 +554,19 @@ class WindowsDiskBackend(DiskBackend):
         for idx, ent in enumerate(entries):
             ctypes.memmove(ctypes.addressof(out_buf) + base + idx * psize, ctypes.byref(ent), psize)
         ret = wintypes.DWORD(0)
-        ok = ctypes.windll.kernel32.DeviceIoControl(
+        ok = k32.DeviceIoControl(
             handle, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, out_buf, total_len, None, 0, ctypes.byref(ret), None
         )
         if not ok:
-            raise DiskOperationError(f"IOCTL_DISK_SET_DRIVE_LAYOUT_EX 失败 ({ctypes.GetLastError()})")
-        ctypes.windll.kernel32.DeviceIoControl(
+            raise DiskOperationError(f"IOCTL_DISK_SET_DRIVE_LAYOUT_EX 失败 ({ctypes.get_last_error()})")
+        k32.DeviceIoControl(
             handle, IOCTL_DISK_UPDATE_PROPERTIES, None, 0, None, 0, ctypes.byref(ret), None
         )
 
     def create_gpt_partition(
         self, disk_id: str, size_bytes: int, type_guid: str, name: str
     ) -> PartitionInfo:
+        k32 = _get_kernel32()
         disk = self.get_disk_info(disk_id)
         assert_safe_target_disk(disk)
         disk_num = _disk_num_from_id(disk_id)
@@ -502,33 +606,35 @@ class WindowsDiskBackend(DiskBackend):
                 mountpoint=None,
             )
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            k32.CloseHandle(handle)
 
     def set_gpt_partition_type(
         self, disk_id: str, part_index: int, type_guid: str, name: Optional[str] = None
     ) -> None:
+        k32 = _get_kernel32()
         disk = self.get_disk_info(disk_id)
         assert_safe_target_disk(disk)
         disk_num = _disk_num_from_id(disk_id)
-        handle = self._open_disk_handle(disk_num, write=True)
-        try:
-            _buf, hdr, entries = self._get_drive_layout_buffer(handle)
-            found = False
-            for ent in entries:
-                if ent.PartitionNumber == part_index:
-                    ctypes.memmove(
-                        ent.Info.Gpt.PartitionType.raw, guid_str_to_mixed_endian_bytes(type_guid), 16
-                    )
-                    if name is not None:
-                        ent.Info.Gpt.Name = name[:36]
-                    ent.RewritePartition = 1
-                    found = True
-                    break
-            if not found:
-                raise DiskOperationError(f"未找到分区 {part_index}")
-            self._write_drive_layout(handle, hdr, entries)
-        finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+        with self._lock_and_dismount_disk_volumes(disk):
+            handle = self._open_disk_handle(disk_num, write=True)
+            try:
+                _buf, hdr, entries = self._get_drive_layout_buffer(handle)
+                found = False
+                for ent in entries:
+                    if ent.PartitionNumber == part_index:
+                        ctypes.memmove(
+                            ent.Info.Gpt.PartitionType.raw, guid_str_to_mixed_endian_bytes(type_guid), 16
+                        )
+                        if name is not None:
+                            ent.Info.Gpt.Name = name[:36]
+                        ent.RewritePartition = 1
+                        found = True
+                        break
+                if not found:
+                    raise DiskOperationError(f"未找到分区 {part_index}")
+                self._write_drive_layout(handle, hdr, entries)
+            finally:
+                k32.CloseHandle(handle)
 
     def format_fat32(self, disk_id: str, part_index: int, volume_label: str) -> Optional[str]:
         disk_num = _disk_num_from_id(disk_id)
@@ -558,7 +664,7 @@ class WindowsDiskBackend(DiskBackend):
             "  $used = (Get-Volume).DriveLetter | Where-Object { $_ }; "
             "  $free = [char[]](90..68) | Where-Object { $used -notcontains $_ } | Select-Object -First 1; "
             "  if (-not $free) { throw 'No free drive letter' }; "
-            "  $p | Set-Partition -NewDriveLetter $free | Out-Null; "
+            f"  Add-PartitionAccessPath -DiskNumber {disk_num} -PartitionNumber {part_index} -AccessPath \"${{free}}:\\\" | Out-Null; "
             "  Start-Sleep -Milliseconds 400; "
             "  Write-Output $free "
             "} else { Write-Output $p.DriveLetter }"
@@ -611,6 +717,7 @@ class WindowsDiskBackend(DiskBackend):
 
     @contextmanager
     def open_partition_raw_reader(self, disk_id: str, part_index: int):
+        k32 = _get_kernel32()
         disk = self.get_disk_info(disk_id)
         part = next((p for p in disk.partitions if p.index == part_index), None)
         if part is None:
@@ -620,29 +727,32 @@ class WindowsDiskBackend(DiskBackend):
         try:
             yield _WinPartitionStream(handle, part.start_lba * SECTOR_SIZE, part.size_bytes, writable=False)
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            k32.CloseHandle(handle)
 
     @contextmanager
     def open_partition_raw_writer(self, disk_id: str, part_index: int):
+        k32 = _get_kernel32()
         disk = self.get_disk_info(disk_id)
         assert_safe_target_disk(disk)
         part = next((p for p in disk.partitions if p.index == part_index), None)
         if part is None:
             raise DiskOperationError(f"未找到分区 {part_index}")
         disk_num = _disk_num_from_id(disk_id)
-        handle = self._open_disk_handle(disk_num, write=True)
-        try:
-            yield _WinPartitionStream(handle, part.start_lba * SECTOR_SIZE, part.size_bytes, writable=True)
-        finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+        with self._lock_and_dismount_disk_volumes(disk):
+            handle = self._open_disk_handle(disk_num, write=True)
+            try:
+                yield _WinPartitionStream(handle, part.start_lba * SECTOR_SIZE, part.size_bytes, writable=True)
+            finally:
+                k32.CloseHandle(handle)
 
     def flush_disk(self, disk_id: str) -> None:
+        k32 = _get_kernel32()
         disk_num = _disk_num_from_id(disk_id)
         handle = self._open_disk_handle(disk_num, write=True)
         try:
-            ctypes.windll.kernel32.FlushFileBuffers(handle)
+            k32.FlushFileBuffers(handle)
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            k32.CloseHandle(handle)
 
 
 class _WinPartitionStream:
@@ -665,40 +775,42 @@ class _WinPartitionStream:
         return self._pos
 
     def read(self, n: int = -1) -> bytes:
+        k32 = _get_kernel32()
         rem = max(0, self._size - self._pos)
         want = rem if n < 0 else min(n, rem)
         if want == 0:
             return b""
         aligned = ((want + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
-        ctypes.windll.kernel32.SetFilePointerEx(
+        k32.SetFilePointerEx(
             self._h, ctypes.c_longlong(self._base + self._pos), None, 0
         )
         buf = ctypes.create_string_buffer(aligned)
         read_n = wintypes.DWORD(0)
-        ok = ctypes.windll.kernel32.ReadFile(self._h, buf, aligned, ctypes.byref(read_n), None)
+        ok = k32.ReadFile(self._h, buf, aligned, ctypes.byref(read_n), None)
         if not ok:
-            raise OSError(f"ReadFile failed ({ctypes.GetLastError()})")
+            raise OSError(f"ReadFile failed ({ctypes.get_last_error()})")
         out = buf.raw[:want]
         self._pos += len(out)
         return out
 
     def write(self, data: bytes) -> int:
+        k32 = _get_kernel32()
         if not self._writable:
             raise OSError("Stream not writable")
         if self._pos + len(data) > self._size:
             raise OSError("Write exceeds partition boundary")
         pad = (-len(data)) % SECTOR_SIZE
         payload = data + (b"\x00" * pad if pad else b"")
-        ctypes.windll.kernel32.SetFilePointerEx(
+        k32.SetFilePointerEx(
             self._h, ctypes.c_longlong(self._base + self._pos), None, 0
         )
         written = wintypes.DWORD(0)
-        ok = ctypes.windll.kernel32.WriteFile(self._h, payload, len(payload), ctypes.byref(written), None)
+        ok = k32.WriteFile(self._h, payload, len(payload), ctypes.byref(written), None)
         if not ok:
-            raise OSError(f"WriteFile failed ({ctypes.GetLastError()})")
+            raise OSError(f"WriteFile failed ({ctypes.get_last_error()})")
         self._pos += len(data)
         return len(data)
 
     def flush(self) -> None:
         if self._writable:
-            ctypes.windll.kernel32.FlushFileBuffers(self._h)
+            _get_kernel32().FlushFileBuffers(self._h)
