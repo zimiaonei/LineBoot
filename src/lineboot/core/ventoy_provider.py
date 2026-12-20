@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tarfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Optional
+
+
+@dataclass
+class VentoyBundle:
+    root_dir: Path
+    version: str
+    has_windows_cli: bool
+    has_linux_script: bool
+    boot_img: Optional[Path]
+    core_img_xz: Optional[Path]
+    disk_img_xz: Optional[Path]
+
+
+def _default_config_path() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA", str(Path.home())))
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return base / "lineboot" / "config.json"
+
+
+def _default_cache_dir() -> Path:
+    return _default_config_path().parent / "ventoy_cache"
+
+
+def load_app_config(config_path: Optional[Path] = None) -> Dict:
+    path = Path(config_path) if config_path else _default_config_path()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_app_config(cfg: Dict, config_path: Optional[Path] = None) -> None:
+    path = Path(config_path) if config_path else _default_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _probe_bundle_dir(root: Path) -> Optional[VentoyBundle]:
+    if not root.exists() or not root.is_dir():
+        return None
+    # Allow one level of nested ventoy-X.Y.Z directory
+    candidates = [root]
+    try:
+        for child in root.iterdir():
+            if child.is_dir() and "ventoy" in child.name.lower():
+                candidates.append(child)
+    except OSError:
+        pass
+
+    for cand in candidates:
+        win_cli = cand / "Ventoy2Disk.exe"
+        linux_sh = cand / "Ventoy2Disk.sh"
+        boot_img = cand / "boot" / "boot.img"
+        core_xz = cand / "boot" / "core.img.xz"
+        disk_xz = cand / "ventoy" / "ventoy.disk.img.xz"
+        ver_file = cand / "ventoy" / "version"
+
+        has_win = win_cli.exists()
+        has_linux = linux_sh.exists()
+        has_native_imgs = boot_img.exists() and core_xz.exists() and disk_xz.exists()
+        if not (has_win or has_linux or has_native_imgs):
+            continue
+
+        version = "unknown"
+        if ver_file.exists():
+            try:
+                version = ver_file.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0]
+            except Exception:
+                version = "unknown"
+        return VentoyBundle(
+            root_dir=cand.resolve(),
+            version=version,
+            has_windows_cli=has_win,
+            has_linux_script=has_linux,
+            boot_img=boot_img.resolve() if boot_img.exists() else None,
+            core_img_xz=core_xz.resolve() if core_xz.exists() else None,
+            disk_img_xz=disk_xz.resolve() if disk_xz.exists() else None,
+        )
+    return None
+
+
+def _default_app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[3]
+
+
+def find_ventoy_bundle(
+    app_dir: Optional[Path] = None,
+    config_path: Optional[Path] = None,
+) -> Optional[VentoyBundle]:
+    base_dir = Path(app_dir) if app_dir else _default_app_dir()
+    cfg = load_app_config(config_path)
+
+    search_roots = [base_dir / "vendor" / "ventoy"]
+    configured = cfg.get("ventoy_dir")
+    if configured:
+        search_roots.append(Path(configured))
+    search_roots.append(_default_cache_dir())
+
+    for root in search_roots:
+        bundle = _probe_bundle_dir(root)
+        if bundle is not None:
+            return bundle
+    return None
+
+
+def _is_safe_member_path(dest_root: Path, member_name: str) -> bool:
+    norm = member_name.replace("\\", "/")
+    if norm.startswith("/") or ":" in norm:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if any(p == ".." for p in parts):
+        return False
+    target = (dest_root / norm).resolve()
+    root_r = dest_root.resolve()
+    return target == root_r or str(target).startswith(str(root_r) + os.sep)
+
+
+def import_local_ventoy_source(source: Path, cache_dir: Optional[Path] = None) -> VentoyBundle:
+    """Import Ventoy from a local directory, .zip, or .tar.gz/.tgz archive."""
+    src = Path(source)
+    if not src.exists():
+        raise FileNotFoundError(f"Ventoy source not found: {src}")
+
+    if src.is_dir():
+        bundle = _probe_bundle_dir(src)
+        if bundle is None:
+            raise ValueError("所选目录不是有效的 Ventoy 核心包（缺少 Ventoy2Disk 或 boot/ventoy 文件）")
+        return bundle
+
+    target_root = Path(cache_dir) if cache_dir else _default_cache_dir()
+    if target_root.exists():
+        shutil.rmtree(target_root)
+    target_root.mkdir(parents=True, exist_ok=True)
+
+    lower_name = src.name.lower()
+    if lower_name.endswith(".zip"):
+        with zipfile.ZipFile(str(src), "r") as zf:
+            for member in zf.namelist():
+                if not _is_safe_member_path(target_root, member):
+                    raise ValueError(f"Unsafe path in Ventoy zip: {member!r}")
+            zf.extractall(str(target_root))
+    elif lower_name.endswith(".tar.gz") or lower_name.endswith(".tgz") or lower_name.endswith(".tar"):
+        with tarfile.open(str(src), "r:*") as tf:
+            for member in tf.getmembers():
+                if not _is_safe_member_path(target_root, member.name):
+                    raise ValueError(f"Unsafe path in Ventoy archive: {member.name!r}")
+                if member.issym() or member.islnk():
+                    continue
+                tf.extract(member, str(target_root))
+    else:
+        raise ValueError("仅支持 Ventoy 解压目录、.zip 或 .tar.gz/.tgz 压缩包")
+
+    bundle = _probe_bundle_dir(target_root)
+    if bundle is None:
+        raise ValueError("压缩包内未找到有效的 Ventoy 核心文件")
+    return bundle
