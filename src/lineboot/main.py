@@ -65,9 +65,20 @@ def main(argv: Optional[list] = None) -> int:
             if relaunch_as_admin():
                 return 0
 
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LineBoot.App")
+        except Exception:
+            pass
+
     enable_high_dpi()
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("LineBoot")
+    from lineboot.ui.icons import make_app_icon
+
+    app.setWindowIcon(make_app_icon())
 
     from lineboot.ui.main_window import MainWindow
 

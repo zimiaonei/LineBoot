@@ -93,6 +93,8 @@ MSG_INFO = _enum(QtWidgets.QMessageBox, "Icon", "Information")
 MSG_YES = _enum(QtWidgets.QMessageBox, "StandardButton", "Yes")
 MSG_NO = _enum(QtWidgets.QMessageBox, "StandardButton", "No")
 CONN_QUEUED = _enum(Qt, "ConnectionType", "QueuedConnection")
+IMAGE_FORMAT_ARGB32 = _enum(QtGui.QImage, "Format", "Format_ARGB32")
+BUFFER_WRITE_ONLY = _enum(QtCore.QIODevice, "OpenModeFlag", "WriteOnly")
 
 
 def enable_high_dpi() -> None:

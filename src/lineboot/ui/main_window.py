@@ -38,7 +38,7 @@ from lineboot.core.ventoy_provider import (
     load_app_config,
     save_app_config,
 )
-from lineboot.ui.icons import make_line_icon
+from lineboot.ui.icons import make_app_icon, make_line_icon
 from lineboot.ui.qt_compat import (
     CONN_QUEUED,
     CURSOR_POINTING_HAND,
@@ -158,7 +158,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         title_suffix = "（演练模式）" if is_mock else ""
         self.setWindowTitle(f"LineBoot · 全场景装机盘工具{title_suffix}")
-        self.setWindowIcon(make_line_icon("logo", 24))
+        self.setWindowIcon(make_app_icon())
         self.resize(1000, 760)
         self.setMinimumSize(880, 640)
         self.setStyleSheet(build_stylesheet())

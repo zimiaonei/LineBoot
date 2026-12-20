@@ -253,6 +253,27 @@ def build_deb_with_info(project_root: Path, out_dir: Path) -> Tuple[Path, Option
         desktop_raw = (linux_pkg_dir / "lineboot.desktop").read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8")
         _add_bytes_to_tar(tf, "./usr/share/applications/lineboot.desktop", desktop_raw, mode=0o644, mtime=mtime)
 
+        icons_root = project_root / "packaging" / "icons"
+        svg_path = icons_root / "lineboot.svg"
+        if svg_path.exists():
+            svg_raw = svg_path.read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8")
+            _add_bytes_to_tar(tf, "./usr/share/icons/hicolor/scalable/apps/lineboot.svg", svg_raw, mode=0o644, mtime=mtime)
+        hicolor_root = icons_root / "hicolor"
+        if hicolor_root.exists():
+            for sz_dir in sorted(hicolor_root.iterdir()):
+                png_file = sz_dir / "apps" / "lineboot.png"
+                if sz_dir.is_dir() and png_file.exists():
+                    _add_bytes_to_tar(
+                        tf,
+                        f"./usr/share/icons/hicolor/{sz_dir.name}/apps/lineboot.png",
+                        png_file.read_bytes(),
+                        mode=0o644,
+                        mtime=mtime,
+                    )
+        pix_256 = hicolor_root / "256x256" / "apps" / "lineboot.png"
+        if pix_256.exists():
+            _add_bytes_to_tar(tf, "./usr/share/pixmaps/lineboot.png", pix_256.read_bytes(), mode=0o644, mtime=mtime)
+
         policy_raw = (linux_pkg_dir / "com.lineboot.policy").read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8")
         _add_bytes_to_tar(
             tf,

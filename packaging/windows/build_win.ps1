@@ -22,6 +22,12 @@ Write-Output '== Checking embedded UAC manifest =='
 $PyExe = Join-Path $Root '.venv\Scripts\python.exe'
 & $PyExe -c "import pefile; pe = pefile.PE(r'$ExePath'); raw = b''; [None for e in getattr(pe, 'DIRECTORY_ENTRY_RESOURCE', type('',(),{'entries':[]})()).entries]; data = open(r'$ExePath','rb').read(); print('UAC requireAdministrator present:', b'requireAdministrator' in data)"
 
+Write-Output '== Verifying embedded application icon =='
+& $PyExe -c "import pefile; from pathlib import Path; pe = pefile.PE(r'$ExePath'); rsrc = {e.id: e for e in pe.DIRECTORY_ENTRY_RESOURCE.entries if e.id is not None}; assert 14 in rsrc and 3 in rsrc, f'Missing icon resources: {list(rsrc.keys())}'; blobs = [pe.get_data(sub.data.struct.OffsetToData, sub.data.struct.Size) for ie in rsrc[3].directory.entries for sub in ie.directory.entries]; assert len(blobs) >= 9, f'Expected >=9 embedded icons, got {len(blobs)}'; png256 = Path(r'$Root\packaging\icons\hicolor\256x256\apps\lineboot.png').read_bytes(); assert any(b == png256 for b in blobs), 'Embedded 256x256 PNG does not match lineboot.png'; print(f'Embedded icon OK: {len(blobs)} icon images (256x256 PNG verified)')"
+if ($LASTEXITCODE -ne 0) {
+    throw "Embedded icon verification failed with exit code $LASTEXITCODE"
+}
+
 Write-Output '== Verifying bundled offline Ventoy (Windows) =='
 $PyExe = Join-Path $Root '.venv\Scripts\python.exe'
 $InternalDir = Join-Path $Root 'dist\LineBoot\_internal'

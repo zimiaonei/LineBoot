@@ -4,6 +4,8 @@ import sys
 
 project_root = Path(SPECPATH).resolve().parents[1]
 src_dir = project_root / "src"
+icon_path = project_root / "packaging" / "icons" / "lineboot.ico"
+assert icon_path.exists(), f"Missing Windows icon: {icon_path}"
 
 datas = []
 vendor_ventoy_root = project_root / "vendor" / "ventoy"
@@ -75,6 +77,7 @@ exe = EXE(
     upx=False,
     console=False,
     uac_admin=True,
+    icon=str(icon_path),
     disable_windowed_traceback=False,
 )
 

@@ -3,7 +3,9 @@ from __future__ import annotations
 from lineboot.ui.qt_compat import (
     ANTIALIAS,
     BRUSH_NONE,
+    BRUSH_SOLID,
     CAP_ROUND,
+    IMAGE_FORMAT_ARGB32,
     JOIN_ROUND,
     QtCore,
     QtGui,
@@ -117,3 +119,53 @@ def make_line_icon(name: str, size: int = 16, color: str = "#111111") -> QtGui.Q
     painter.end()
     pm.setDevicePixelRatio(float(scale))
     return QtGui.QIcon(pm)
+
+
+def render_app_icon_image(size: int) -> QtGui.QImage:
+    """Render the LineBoot app icon tile as a transparent square ARGB32 QImage."""
+    if size <= 0:
+        raise ValueError(f"Icon size must be positive: {size}")
+    img = QtGui.QImage(size, size, IMAGE_FORMAT_ARGB32)
+    img.fill(QtGui.QColor(0, 0, 0, 0))
+
+    painter = QtGui.QPainter(img)
+    painter.setRenderHint(ANTIALIAS, True)
+
+    s = float(size)
+    # Outer white rounded-square tile with crisp hairline border for light & dark surfaces
+    margin = s * 0.0625
+    tile_border = max(1.0, s / 32.0)
+    tile_rect = QtCore.QRectF(margin, margin, s - 2.0 * margin, s - 2.0 * margin)
+    tile_pen = QtGui.QPen(QtGui.QColor("#D4D4D8"))
+    tile_pen.setWidthF(tile_border)
+    painter.setPen(tile_pen)
+    painter.setBrush(QtGui.QBrush(QtGui.QColor("#FFFFFF"), BRUSH_SOLID))
+    tile_rad = s * 0.20
+    painter.drawRoundedRect(tile_rect, tile_rad, tile_rad)
+
+    # Centered LineBoot partition line-art mark faithful to make_line_icon("logo")
+    stroke = max(1.3, s * 0.082)
+    mark_pen = QtGui.QPen(QtGui.QColor("#111111"))
+    mark_pen.setWidthF(stroke)
+    mark_pen.setCapStyle(CAP_ROUND)
+    mark_pen.setJoinStyle(JOIN_ROUND)
+    painter.setPen(mark_pen)
+    painter.setBrush(BRUSH_NONE)
+
+    mark_rect = QtCore.QRectF(s * 0.195, s * 0.265, s * 0.610, s * 0.470)
+    mark_rad = s * 0.10
+    painter.drawRoundedRect(mark_rect, mark_rad, mark_rad)
+    painter.drawLine(QtCore.QPointF(s * 0.500, s * 0.265), QtCore.QPointF(s * 0.500, s * 0.735))
+    painter.drawLine(QtCore.QPointF(s * 0.655, s * 0.265), QtCore.QPointF(s * 0.655, s * 0.735))
+    painter.drawLine(QtCore.QPointF(s * 0.315, s * 0.500), QtCore.QPointF(s * 0.385, s * 0.500))
+
+    painter.end()
+    return img
+
+
+def make_app_icon() -> QtGui.QIcon:
+    """Build a multi-resolution QIcon for window titlebars, taskbars, and docks."""
+    icon = QtGui.QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(QtGui.QPixmap.fromImage(render_app_icon_image(sz)))
+    return icon
