@@ -104,6 +104,26 @@ def test_ui_smoke_and_capture_screenshots(tmp_path: Path) -> None:
     assert win._master_summary is not None
     win.grab().save(str(screenshot_dir / "ui_clone_tab.png"))
 
+    # Diagnostics tab smoke: simulate a target boot error log on usb2 and read it
+    mp1 = backend.mount_partition("usb2", 1)
+    log_dir = mp1 / "LINEBOOT_LOGS"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "boot_error_1.log").write_text(
+        "dmesg: Unable to find a medium containing a live file system\n",
+        encoding="utf-8",
+    )
+    backend.unmount_partition("usb2", 1, mp1)
+    win.switch_tab(2)
+    d_idx = win.diag_panel.disk_combo.findData("usb2")
+    assert d_idx > 0
+    win.diag_panel.disk_combo.setCurrentIndex(d_idx)
+    rep = win.diag_panel.read_current_disk()
+    app.processEvents()
+    assert rep is not None
+    assert rep.summary_severity == "error"
+    assert "live file system" in win.diag_panel.summary_title.text()
+    win.grab().save(str(screenshot_dir / "ui_diag_tab.png"))
+
     # SettingsDialog smoke
     sdlg = SettingsDialog(win.config, parent=win)
     sdlg.workers_spin.setValue(6)
@@ -114,3 +134,4 @@ def test_ui_smoke_and_capture_screenshots(tmp_path: Path) -> None:
     assert (screenshot_dir / "ui_mix_flash.png").exists()
     assert (screenshot_dir / "ui_backup_dialog.png").exists()
     assert (screenshot_dir / "ui_clone_tab.png").exists()
+    assert (screenshot_dir / "ui_diag_tab.png").exists()

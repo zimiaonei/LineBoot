@@ -11,6 +11,10 @@ from lineboot.core.backup_manager import (
     execute_verified_backup,
     scan_disk_data,
 )
+from lineboot.core.boot_diag import (
+    install_tail_boot_logging,
+    seed_ventoy_log_dir,
+)
 from lineboot.core.fat32_tools import (
     inject_same_arch_chainload_entries,
     patch_grub_cfg_for_fat32,
@@ -170,6 +174,7 @@ class MixFlashEngine:
         progress_cb: Optional[Callable[[TaskProgress], None]],
         log_cb: Optional[Callable[[str], None]],
         cancel_event=None,
+        enable_boot_logging: bool = True,
     ) -> TaskResult:
         try:
             disk = self.backend.get_disk_info(disk_id)
@@ -234,6 +239,15 @@ class MixFlashEngine:
                         if iso.efi_in_eltorito or not (mnt / "EFI" / "BOOT").exists():
                             extract_eltorito_efi(iso.path, mnt)
                         patch_grub_cfg_for_fat32(mnt, iso.volume_label, fat_lbl, volume_uuid=vol_uuid)
+                        if enable_boot_logging:
+                            install_tail_boot_logging(
+                                mnt,
+                                part_plan.name,
+                                part_plan.arch,
+                                TailWriteMode.FAT32_EXTRACT,
+                                iso_volume_label=iso.volume_label,
+                                enable_initrd_overlay=True,
+                            )
                     finally:
                         self.backend.unmount_partition(disk_id, created.index, mnt)
                     self.backend.set_gpt_partition_type(disk_id, created.index, GPT_TYPE_ESP, part_plan.name)
@@ -259,6 +273,16 @@ class MixFlashEngine:
                             iso.volume_label,
                             fallback_kernel_path=iso.kernel_hint_path,
                         )
+                        if enable_boot_logging:
+                            install_tail_boot_logging(
+                                mnt,
+                                part_plan.name,
+                                part_plan.arch,
+                                TailWriteMode.SPLIT_BOOT_RAW_ISO,
+                                iso_volume_label=iso.volume_label,
+                                enable_initrd_overlay=False,
+                                fallback_kernel_path=iso.kernel_hint_path,
+                            )
                     finally:
                         self.backend.unmount_partition(disk_id, created.index, mnt)
                     self.backend.set_gpt_partition_type(disk_id, created.index, GPT_TYPE_ESP, part_plan.name)
@@ -291,24 +315,28 @@ class MixFlashEngine:
                     self.backend.unmount_partition(disk_id, first_idx, mnt)
                 self._log(log_cb, f"[{disk_id}] 已向首个 {arch.display_label} 引导区注入 {len(peers)} 个跳转菜单项")
 
-            # 5. Copy Ventoy main-zone ISOs
-            if plan.ventoy_images:
-                self._emit(progress_cb, disk_id, TaskStatus.COPYING_VENTOY, 0.72, "正在拷贝 Ventoy 主区镜像…")
+            # 5. Seed Ventoy log dir & copy Ventoy main-zone ISOs
+            if plan.ventoy_images or enable_boot_logging:
+                self._emit(progress_cb, disk_id, TaskStatus.COPYING_VENTOY, 0.72, "正在准备 Ventoy 主区…")
                 v_mnt = self.backend.mount_partition(disk_id, 1)
                 try:
-                    total_v = sum(i.total_size for i in plan.ventoy_images)
-                    done_v = 0
-                    for iso in plan.ventoy_images:
-                        def _cp(d_b: int, _t_b: int) -> None:
-                            overall = done_v + d_b
-                            frac = 0.72 + 0.23 * (overall / total_v if total_v > 0 else 1.0)
-                            self._emit(progress_cb, disk_id, TaskStatus.COPYING_VENTOY, frac, f"拷贝: {iso.filename}", overall, total_v)
+                    if enable_boot_logging:
+                        seed_ventoy_log_dir(v_mnt)
+                        self._log(log_cb, f"[{disk_id}] 已初始化 LINEBOOT_LOGS 自动日志目录")
+                    if plan.ventoy_images:
+                        total_v = sum(i.total_size for i in plan.ventoy_images)
+                        done_v = 0
+                        for iso in plan.ventoy_images:
+                            def _cp(d_b: int, _t_b: int) -> None:
+                                overall = done_v + d_b
+                                frac = 0.72 + 0.23 * (overall / total_v if total_v > 0 else 1.0)
+                                self._emit(progress_cb, disk_id, TaskStatus.COPYING_VENTOY, frac, f"拷贝: {iso.filename}", overall, total_v)
 
-                        written = _copy_file_verified(
-                            iso.path, v_mnt / iso.filename, progress_cb=_cp, cancel_event=cancel_event
-                        )
-                        done_v += written
-                        self._log(log_cb, f"[{disk_id}] 已拷贝主区镜像: {iso.filename}")
+                            written = _copy_file_verified(
+                                iso.path, v_mnt / iso.filename, progress_cb=_cp, cancel_event=cancel_event
+                            )
+                            done_v += written
+                            self._log(log_cb, f"[{disk_id}] 已拷贝主区镜像: {iso.filename}")
                 finally:
                     self.backend.unmount_partition(disk_id, 1, v_mnt)
 
@@ -338,6 +366,7 @@ class MixFlashEngine:
         progress_cb: Optional[Callable[[TaskProgress], None]] = None,
         log_cb: Optional[Callable[[str], None]] = None,
         cancel_event=None,
+        enable_boot_logging: bool = True,
     ) -> Dict[str, TaskResult]:
         if not disk_ids:
             return {}
@@ -360,6 +389,7 @@ class MixFlashEngine:
                     progress_cb,
                     log_cb,
                     cancel_event,
+                    enable_boot_logging,
                 ): did
                 for did in healthy_ids
             }

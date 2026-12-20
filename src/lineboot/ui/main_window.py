@@ -52,6 +52,7 @@ from lineboot.ui.theme import (
 )
 from lineboot.ui.widgets.backup_dialog import BackupDialog
 from lineboot.ui.widgets.clone_panel import ClonePanel
+from lineboot.ui.widgets.diag_panel import DiagPanel
 from lineboot.ui.widgets.disk_grid import DiskGridWidget
 from lineboot.ui.widgets.image_list import ImageListWidget
 from lineboot.ui.widgets.log_drawer import LogDrawer
@@ -166,6 +167,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tab_clone_btn.clicked.connect(lambda: self.switch_tab(1))
         tl.addWidget(self.tab_clone_btn)
 
+        self.tab_diag_btn = QtWidgets.QPushButton("故障诊断")
+        self.tab_diag_btn.setObjectName("NavTab")
+        self.tab_diag_btn.setProperty("active", "false")
+        self.tab_diag_btn.setCursor(CURSOR_POINTING_HAND)
+        self.tab_diag_btn.clicked.connect(lambda: self.switch_tab(2))
+        tl.addWidget(self.tab_diag_btn)
+
         tl.addStretch(1)
 
         if self.is_mock:
@@ -208,6 +216,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.clone_panel.selectionChanged.connect(lambda _ids: self._update_bottom_bar())
         self.stack.addWidget(self.clone_panel)
 
+        self.diag_panel = DiagPanel(self.backend)
+        self.diag_panel.refreshRequested.connect(self.refresh_disks)
+        self.diag_panel.disk_combo.currentIndexChanged.connect(lambda _i: self._update_bottom_bar())
+        self.stack.addWidget(self.diag_panel)
+
         bl.addWidget(self.stack)
         scroll.setWidget(body_holder)
         outer.addWidget(scroll, 1)
@@ -240,6 +253,7 @@ class MainWindow(QtWidgets.QMainWindow):
         bb_outer.addLayout(cta_row)
 
         self.log_drawer = LogDrawer()
+        self.diag_panel.statusMessage.connect(self.log_drawer.append_log)
         bb_outer.addWidget(self.log_drawer)
         outer.addWidget(bottom_bar)
 
@@ -326,7 +340,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def switch_tab(self, index: int) -> None:
         self._active_tab = index
         self.stack.setCurrentIndex(index)
-        for btn, is_active in ((self.tab_mix_btn, index == 0), (self.tab_clone_btn, index == 1)):
+        for btn, is_active in (
+            (self.tab_mix_btn, index == 0),
+            (self.tab_clone_btn, index == 1),
+            (self.tab_diag_btn, index == 2),
+        ):
             btn.setProperty("active", "true" if is_active else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
@@ -409,6 +427,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._recompute_plan()
         self.clone_panel.set_disks(self._disks, self._scan_reports)
+        self.diag_panel.set_disks(self._disks)
         self.log_drawer.append_log(f"已刷新 U 盘列表：发现 {len(self._disks)} 个安全可移动设备")
 
     def _selected_mix_disk_ids(self) -> List[str]:
@@ -517,7 +536,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 note = f" · {dirty_cnt} 盘含原有数据（开始前将提示备份）" if dirty_cnt else " · 均为可安全写入空盘"
                 self.summary_lbl.setText(f"已选 {len(sel_ids)} 盘{note}")
                 self.primary_btn.setEnabled(True)
-        else:
+        elif self._active_tab == 1:
             self.primary_btn.setText("开始一键克隆 →")
             mid = self.clone_panel.current_master_id()
             tids = self.clone_panel.selected_target_ids()
@@ -539,6 +558,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 note = f" · {dirty_cnt} 盘含原有数据（开始前将提示备份）" if dirty_cnt else ""
                 self.summary_lbl.setText(f"1 母盘 → {len(tids)} 目标盘并发克隆{note}")
                 self.primary_btn.setEnabled(True)
+        else:
+            self.primary_btn.setText("读取当前盘日志 →")
+            did = self.diag_panel.current_disk_id()
+            if not did:
+                self.summary_lbl.setText("在上方选择待排查的 U 盘后读取引导报错日志")
+                self.primary_btn.setEnabled(False)
+            else:
+                self.summary_lbl.setText("将扫描 Ventoy 主区与末尾隐藏 ESP 分区内的引导记录")
+                self.primary_btn.setEnabled(True)
 
     def _confirm_backup_for(self, target_ids: List[str]) -> Optional[BackupDecision]:
         reports = [
@@ -558,6 +586,9 @@ class MainWindow(QtWidgets.QMainWindow):
         return dlg.get_decision()
 
     def _on_primary_clicked(self) -> None:
+        if self._active_tab == 2:
+            self.diag_panel.read_current_disk()
+            return
         if self.ventoy_bundle is None:
             self.open_settings()
             return
@@ -572,6 +603,7 @@ class MainWindow(QtWidgets.QMainWindow):
             bundle = self.ventoy_bundle
             workers = int(self.config.get("max_workers", 4))
             shield = bool(self.config.get("shield_vtoyefi_arm64", True))
+            boot_log = bool(self.config.get("enable_boot_logging", True))
             overrides = dict(self._mode_overrides)
             self._cancel_event.clear()
 
@@ -586,6 +618,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     progress_cb=progress_cb,
                     log_cb=log_cb,
                     cancel_event=self._cancel_event,
+                    enable_boot_logging=boot_log,
                 )
 
             self._start_worker(_job)

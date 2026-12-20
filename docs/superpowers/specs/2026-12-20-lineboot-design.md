@@ -66,7 +66,12 @@ Tail 33 Sectors   | Backup GPT Header & Table
 拖入镜像自动分类与估算容量 -> 实时线条标尺展示 GPT 切分比例 -> 勾选 1~N 块任意容量 U 盘 -> 备份预检 -> 默认 4 路并发（可调 1~8）各自独立执行与进度展示，单盘失败互不拖累。
 
 ### 4.3 模式二：母盘克隆（自适应多盘复刻）
-选定 1 块已测通 GPT+Ventoy 母盘 -> 自动透视 Ventoy 已用文件体积 + 末尾独立分区清单 -> 算出最低容量门槛（`Ventoy已用 * 1.05 + 32MiB + 末尾总大小 + 256MiB`）-> 备份预检 -> 安装对应保留空间 Ventoy GPT -> 单次读母盘 4 MiB 块并发扇出 RAW 写入多张目标盘末尾分区 -> 同步拷贝母盘 Ventoy 主区文件并校验。
+选定 1 块已测通 GPT+Ventoy 母盘 -> 自动透视 Ventoy 已用文件体积 + 末尾独立分区清单 -> 算出最低容量门槛（`Ventoy已用 * 1.05 + 32MiB + 末尾总大小 + 256MiB`）-> 备份预检 -> 安装对应保留空间 Ventoy GPT -> 单次读母盘 4 MiB 块并发扇出 RAW 写入多张目标盘末尾分区 -> 同步拷贝母盘 Ventoy 主区文件（跳过旧 `LINEBOOT_LOGS/boot_error_*.log`）并校验。
+
+### 4.4 模式三：引导报错自动记录与「故障诊断」
+- **第 1 层（GRUB2 阶段）**：末尾 FAT32 / 64MB 引导小分区预分配 1024 字节 `EFI/BOOT/lineboot.env`，通过 `save_env` 自动记录 `grub_entered`、`searching_iso`、`err_iso_not_found`、`loading_kernel`、`err_kernel_failed`、`err_initrd_failed`、`kernel_handed_off` 等状态与 `$grub_cpu`/`$grub_platform`，并保留 `.orig` 与 `[LineBoot] 纯净原版引导` 兜底菜单项。
+- **第 2 层（Initramfs/内核阶段）**：在策略 1（FAT32 释放）中附加纯 Python `newc` CPIO+gzip 叠加包 `/EFI/BOOT/lb-diag.cpio.gz`（含 `initramfs-tools` `scripts/panic/99lineboot_log` 与 `dracut` emergency hook），进不去系统触发 panic/emergency 时自动挂载 U 盘 `Ventoy` 主区或末尾 ESP 写入 `LINEBOOT_LOGS/boot_error_*.log`（含 `uname -a`、`/proc/cmdline`、`/proc/partitions`、`blkid`、`dmesg` 末尾 200 行、`casper.log` / `rdsosreport.txt`）。
+- **第 3 层（LineBoot「故障诊断」页）**：插回电脑后自动读取 Ventoy 主区与末尾隐藏 ESP 分区中的 `lineboot.env` 与 `.log`，智能识别常见故障特征（含 `never_booted` 的 Stage 0 Secure Boot / 接口 / 架构提示）并支持一键导出 `.txt` 报告和清空旧日志。
 
 ## 5. 极简线条风视觉规范
 - 画布 `#FAFAFA`，卡片 `#FFFFFF`，结构线 `1px solid #D4D4D8`，强调/选中边框 `1.5px solid #111111`，微圆角 `4px`，无阴影无渐变。

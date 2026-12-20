@@ -109,7 +109,8 @@ def test_end_to_end_mix_flash_and_adaptive_master_clone(tmp_path: Path) -> None:
     summary = inspect_master_disk(backend, "usb2")
     assert len(summary.tail_partitions) == 4  # LA1 FAT32 + LA2 Boot + LA2 Raw ISO + ARM64 FAT32
     assert summary.vtoyefi_arm64_disabled is True
-    assert summary.ventoy_file_count == 1
+    assert "Win11_x64.iso" in summary.ventoy_files
+    assert "LINEBOOT_LOGS/.lineboot_usb" in summary.ventoy_files
 
     cloner = MasterCloneEngine(backend, bundle, max_workers=2)
     clone_res = cloner.run(

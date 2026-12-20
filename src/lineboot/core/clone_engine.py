@@ -48,6 +48,9 @@ def inspect_master_disk(backend: DiskBackend, master_disk_id: str) -> MasterDisk
                 try:
                     if fp.is_file():
                         rel = str(fp.relative_to(v_mnt)).replace("\\", "/")
+                        # Skip old target boot-error logs so cloned drives start clean while keeping marker/README
+                        if rel.startswith("LINEBOOT_LOGS/boot_error_") and rel.endswith(".log"):
+                            continue
                         ventoy_files.append(rel)
                         ventoy_used += fp.stat().st_size
                 except OSError:

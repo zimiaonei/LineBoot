@@ -73,6 +73,7 @@ def write_split_boot_stub_grub_cfg(
     stub_dir: Path,
     iso_volume_label: str,
     fallback_kernel_path: Optional[str] = None,
+    marker_filename: Optional[str] = None,
 ) -> List[Path]:
     """Write chainload grub.cfg into both EFI/BOOT/grub.cfg and boot/grub/grub.cfg."""
     stub_dir = Path(stub_dir)
@@ -86,23 +87,61 @@ def write_split_boot_stub_grub_cfg(
         "insmod search_label",
         "insmod search_fs_file",
     ]
+    if marker_filename:
+        lines.extend(
+            [
+                "insmod loadenv",
+                f'search --no-floppy --set=lb_env_dev --file "/EFI/BOOT/{marker_filename}"',
+                'if [ -n "$lb_env_dev" ]; then',
+                '    set lb_env="($lb_env_dev)/EFI/BOOT/lineboot.env"',
+                "    set lb_status=searching_iso",
+                "    set lb_cpu=$grub_cpu",
+                "    set lb_plat=$grub_platform",
+                "    set lb_cmdpath=$cmdpath",
+                "    save_env -f $lb_env lb_status lb_cpu lb_plat lb_cmdpath",
+                "fi",
+            ]
+        )
     if label_escaped:
         lines.append(f'search --no-floppy --set=root --label "{label_escaped}"')
     if fallback_kernel_path:
         kpath = fallback_kernel_path if fallback_kernel_path.startswith("/") else "/" + fallback_kernel_path
-        lines.append("if [ -z \"$root\" ]; then")
+        lines.append('if [ -z "$root" ]; then')
         lines.append(f'    search --no-floppy --set=root --file "{kpath}"')
         lines.append("fi")
-    lines.extend(
-        [
-            "if [ -f ($root)/boot/grub/grub.cfg ]; then",
-            "    configfile ($root)/boot/grub/grub.cfg",
-            "elif [ -f ($root)/EFI/BOOT/grub.cfg ]; then",
-            "    configfile ($root)/EFI/BOOT/grub.cfg",
-            "fi",
-            "",
-        ]
-    )
+
+    if marker_filename:
+        lines.extend(
+            [
+                'if [ -z "$root" ]; then',
+                '    if [ -n "$lb_env" ]; then set lb_status=err_iso_not_found; save_env -f $lb_env lb_status; fi',
+                '    echo "[LineBoot] 未找到原盘 ISO9660 分区，已记录错误状态到 U 盘 (10 秒后退出)..."',
+                "    sleep 10",
+                "elif [ -f ($root)/boot/grub/grub.cfg ]; then",
+                '    if [ -n "$lb_env" ]; then set lb_status=iso_grub_loaded; save_env -f $lb_env lb_status; fi',
+                "    configfile ($root)/boot/grub/grub.cfg",
+                "elif [ -f ($root)/EFI/BOOT/grub.cfg ]; then",
+                '    if [ -n "$lb_env" ]; then set lb_status=iso_grub_loaded; save_env -f $lb_env lb_status; fi',
+                "    configfile ($root)/EFI/BOOT/grub.cfg",
+                "else",
+                '    if [ -n "$lb_env" ]; then set lb_status=err_iso_not_found; save_env -f $lb_env lb_status; fi',
+                '    echo "[LineBoot] 已找到分区但未找到 grub.cfg，已记录错误状态到 U 盘 (10 秒后退出)..."',
+                "    sleep 10",
+                "fi",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "if [ -f ($root)/boot/grub/grub.cfg ]; then",
+                "    configfile ($root)/boot/grub/grub.cfg",
+                "elif [ -f ($root)/EFI/BOOT/grub.cfg ]; then",
+                "    configfile ($root)/EFI/BOOT/grub.cfg",
+                "fi",
+                "",
+            ]
+        )
     content = "\n".join(lines)
     written: List[Path] = []
     for rel in (Path("EFI/BOOT/grub.cfg"), Path("boot/grub/grub.cfg")):

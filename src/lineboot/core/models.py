@@ -249,3 +249,25 @@ class TaskResult:
     message: str
     backup_receipt: Optional[BackupReceipt] = None
     error: Optional[str] = None
+
+
+@dataclass
+class PartitionDiagRecord:
+    part_index: int
+    part_name: str
+    env_vars: Dict[str, str]
+    log_files: Dict[str, str]
+    stage: str
+    severity: str  # "info", "ok", "warn", "error"
+    title: str
+    advice: List[str] = field(default_factory=list)
+
+
+@dataclass
+class UsbDiagReport:
+    disk: DiskInfo
+    partition_records: List[PartitionDiagRecord]
+    ventoy_logs: Dict[str, str]
+    summary_severity: str
+    summary_title: str
+    summary_advice: List[str] = field(default_factory=list)

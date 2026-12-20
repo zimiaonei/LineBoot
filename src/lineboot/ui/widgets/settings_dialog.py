@@ -68,6 +68,12 @@ class SettingsDialog(QtWidgets.QDialog):
         self.shield_cb.setChecked(bool(self._config.get("shield_vtoyefi_arm64", True)))
         layout.addWidget(self.shield_cb)
 
+        self.boot_log_cb = QtWidgets.QCheckBox(
+            "启用引导报错自动记录（引导失败时自动写日志到 U 盘，便于诊断）"
+        )
+        self.boot_log_cb.setChecked(bool(self._config.get("enable_boot_logging", True)))
+        layout.addWidget(self.boot_log_cb)
+
         btns = QtWidgets.QHBoxLayout()
         btns.addStretch(1)
         cancel_btn = QtWidgets.QPushButton("取消")
@@ -115,6 +121,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._config["ventoy_dir"] = self.ventoy_edit.text().strip()
         self._config["max_workers"] = int(self.workers_spin.value())
         self._config["shield_vtoyefi_arm64"] = bool(self.shield_cb.isChecked())
+        self._config["enable_boot_logging"] = bool(self.boot_log_cb.isChecked())
         self.accept()
 
     def get_config(self) -> Dict:
