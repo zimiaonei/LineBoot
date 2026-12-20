@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lineboot"
-version = "0.2.0"
+version = "0.2.1"
 description = "Minimalist line-art cross-platform GPT Ventoy + multi-tail-partition USB creator and batch cloner"
 readme = "README.md"
 requires-python = ">=3.8"

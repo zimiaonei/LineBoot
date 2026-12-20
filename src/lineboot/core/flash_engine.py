@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -44,7 +45,7 @@ from lineboot.core.planner import plan_disk_layout
 from lineboot.core.platform.base import DiskBackend, assert_safe_target_disk
 from lineboot.core.ventoy_provider import VentoyBundle
 
-_COPY_CHUNK = 4 * 1024 * 1024
+_COPY_CHUNK = 8 * 1024 * 1024
 
 
 def copy_file_verified(
@@ -56,17 +57,23 @@ def copy_file_verified(
     dst.parent.mkdir(parents=True, exist_ok=True)
     total = src.stat().st_size
     done = 0
+    buf = bytearray(_COPY_CHUNK)
+    mv = memoryview(buf)
+    last_emit = 0.0
     with src.open("rb") as f_in, dst.open("wb") as f_out:
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("任务已取消")
-            buf = f_in.read(_COPY_CHUNK)
-            if not buf:
+            n = f_in.readinto(mv)
+            if not n:
                 break
-            f_out.write(buf)
-            done += len(buf)
+            f_out.write(mv[:n])
+            done += n
             if progress_cb is not None:
-                progress_cb(done, total)
+                now = time.monotonic()
+                if (now - last_emit) >= 0.05 or done >= total:
+                    progress_cb(done, total)
+                    last_emit = now
         f_out.flush()
         os.fsync(f_out.fileno())
     if dst.stat().st_size != total:

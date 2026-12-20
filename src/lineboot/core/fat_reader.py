@@ -428,6 +428,230 @@ class _FatReader:
         return self._read_chain(start_cluster, max_size=size)
 
 
+class StreamFatReader:
+    """Zero-mount streaming FAT12/16/32 reader operating on any seekable binary stream."""
+
+    _FAT_CACHE_BLOCK = 4096
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self._fat_cache: Dict[int, bytes] = {}
+        self._stream.seek(0)
+        vbr = self._stream.read(SECTOR_SIZE)
+        if len(vbr) < SECTOR_SIZE or vbr[510:512] != b"\x55\xAA":
+            raise ValueError("Invalid FAT boot sector signature")
+        (
+            self.bps,
+            self.spc,
+            self.reserved,
+            self.num_fats,
+            self.root_entries,
+            tot16,
+            _media,
+            spf16,
+            _spt,
+            _heads,
+            _hidden,
+            tot32,
+        ) = struct.unpack_from("<HBHBHHBHHHII", vbr, 11)
+        if self.bps not in (512, 1024, 2048, 4096) or self.spc == 0 or self.num_fats == 0:
+            raise ValueError("Invalid FAT BPB parameters")
+        self.total_sectors = tot16 if tot16 != 0 else tot32
+        if self.total_sectors == 0:
+            raise ValueError("Invalid FAT total sectors")
+        self.root_dir_sectors = (self.root_entries * 32 + self.bps - 1) // self.bps
+        if spf16 != 0:
+            self.spf = spf16
+        else:
+            self.spf = struct.unpack_from("<I", vbr, 36)[0]
+        if self.spf == 0:
+            raise ValueError("Invalid FAT sectors per FAT")
+        self.fat_start = self.reserved * self.bps
+        self.root_dir_offset = (self.reserved + self.num_fats * self.spf) * self.bps
+        self.data_start_sector = self.reserved + self.num_fats * self.spf + self.root_dir_sectors
+        data_sectors = self.total_sectors - self.data_start_sector
+        if data_sectors <= 0:
+            raise ValueError("Invalid FAT data region")
+        self.total_clusters = data_sectors // self.spc
+        if self.total_clusters < 4085:
+            self.fat_type = 12
+        elif self.total_clusters < 65525:
+            self.fat_type = 16
+        else:
+            self.fat_type = 32
+        self.root_cluster = struct.unpack_from("<I", vbr, 44)[0] if self.fat_type == 32 else 0
+        self.cluster_size = self.bps * self.spc
+        if self.fat_type == 32:
+            serial = struct.unpack_from("<I", vbr, 67)[0]
+            raw_lbl = vbr[71:82]
+        else:
+            serial = struct.unpack_from("<I", vbr, 39)[0]
+            raw_lbl = vbr[43:54]
+        self.volume_uuid: Optional[str] = (
+            f"{(serial >> 16) & 0xFFFF:04X}-{serial & 0xFFFF:04X}" if serial != 0 else None
+        )
+        self.volume_label: str = raw_lbl.decode("ascii", errors="ignore").strip()
+
+    def _read_at(self, offset: int, length: int) -> bytes:
+        if length <= 0 or offset < 0:
+            return b""
+        aligned_start = (offset // SECTOR_SIZE) * SECTOR_SIZE
+        lead = offset - aligned_start
+        aligned_len = ((lead + length + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
+        self._stream.seek(aligned_start)
+        raw = self._stream.read(aligned_len)
+        if not raw:
+            return b""
+        return raw[lead : lead + length]
+
+    def _read_fat_bytes(self, fat_rel_off: int, length: int) -> bytes:
+        block_size = self._FAT_CACHE_BLOCK
+        out = bytearray()
+        pos = fat_rel_off
+        end = fat_rel_off + length
+        while pos < end:
+            blk_idx = pos // block_size
+            blk_off = pos % block_size
+            cached = self._fat_cache.get(blk_idx)
+            if cached is None:
+                cached = self._read_at(self.fat_start + blk_idx * block_size, block_size)
+                if len(self._fat_cache) < 256:
+                    self._fat_cache[blk_idx] = cached
+            if not cached or blk_off >= len(cached):
+                break
+            take = min(end - pos, len(cached) - blk_off)
+            out.extend(cached[blk_off : blk_off + take])
+            pos += take
+        return bytes(out)
+
+    def _next_cluster(self, cluster: int) -> int:
+        if self.fat_type == 12:
+            raw = self._read_fat_bytes(cluster + (cluster // 2), 2)
+            if len(raw) < 2:
+                return 0xFFF
+            val = struct.unpack_from("<H", raw, 0)[0]
+            return (val >> 4) if (cluster & 1) else (val & 0x0FFF)
+        if self.fat_type == 16:
+            raw = self._read_fat_bytes(cluster * 2, 2)
+            if len(raw) < 2:
+                return 0xFFFF
+            return struct.unpack_from("<H", raw, 0)[0]
+        raw = self._read_fat_bytes(cluster * 4, 4)
+        if len(raw) < 4:
+            return 0x0FFFFFFF
+        return struct.unpack_from("<I", raw, 0)[0] & 0x0FFFFFFF
+
+    def _is_eoc(self, cluster: int) -> bool:
+        if self.fat_type == 12:
+            return cluster >= 0xFF8
+        if self.fat_type == 16:
+            return cluster >= 0xFFF8
+        return cluster >= 0x0FFFFFF8
+
+    def _read_chain(self, start_cluster: int, max_size: Optional[int] = None) -> bytes:
+        if start_cluster < 2:
+            return b""
+        out = bytearray()
+        cur = start_cluster
+        seen = set()
+        while cur >= 2 and not self._is_eoc(cur):
+            if cur in seen:
+                break
+            seen.add(cur)
+            off = (self.data_start_sector + (cur - 2) * self.spc) * self.bps
+            chunk = self._read_at(off, self.cluster_size)
+            if not chunk:
+                break
+            out.extend(chunk)
+            if max_size is not None and len(out) >= max_size:
+                return bytes(out[:max_size])
+            cur = self._next_cluster(cur)
+        return bytes(out[:max_size]) if max_size is not None else bytes(out)
+
+    @staticmethod
+    def _parse_dir_entries(raw_dir: bytes) -> List[Tuple[str, bool, int, int]]:
+        entries: List[Tuple[str, bool, int, int]] = []
+        lfn_parts: Dict[int, str] = {}
+        for off in range(0, len(raw_dir) - 31, 32):
+            entry = raw_dir[off : off + 32]
+            first = entry[0]
+            if first == 0x00:
+                break
+            if first == 0xE5:
+                lfn_parts.clear()
+                continue
+            attr = entry[11]
+            if attr == 0x0F:
+                seq = first & 0x3F
+                if first & 0x40:
+                    lfn_parts.clear()
+                lfn_parts[seq] = _FatReader._decode_lfn_chunk(entry)
+                continue
+            if attr & 0x08:  # volume label
+                lfn_parts.clear()
+                continue
+            if lfn_parts:
+                name = "".join(lfn_parts[k] for k in sorted(lfn_parts.keys()))
+                lfn_parts.clear()
+            else:
+                name = _FatReader._decode_short_name(entry)
+            if name in (".", "..", ""):
+                continue
+            is_dir = bool(attr & 0x10)
+            hi = struct.unpack_from("<H", entry, 20)[0]
+            lo = struct.unpack_from("<H", entry, 26)[0]
+            start_cluster = (hi << 16) | lo
+            file_size = struct.unpack_from("<I", entry, 28)[0]
+            entries.append((name, is_dir, start_cluster, file_size))
+        return entries
+
+    def _read_root_dir_bytes(self) -> bytes:
+        if self.fat_type == 32:
+            return self._read_chain(self.root_cluster)
+        return self._read_at(self.root_dir_offset, self.root_dir_sectors * self.bps)
+
+    def _fix_cluster(self, start_cluster: int) -> int:
+        return start_cluster if self.fat_type == 32 else (start_cluster & 0xFFFF)
+
+    def list_dir(self, rel_dir: str = "") -> List[Tuple[str, bool, int, int]]:
+        """List entries in rel_dir case-insensitively without reading unrelated directories."""
+        parts = [p for p in (rel_dir or "").replace("\\", "/").split("/") if p]
+        raw_dir = self._read_root_dir_bytes()
+        entries = self._parse_dir_entries(raw_dir)
+        for seg in parts:
+            seg_low = seg.lower()
+            matched_cluster = 0
+            found = False
+            for name, is_dir, start_cluster, _sz in entries:
+                if is_dir and name.lower() == seg_low:
+                    matched_cluster = self._fix_cluster(start_cluster)
+                    found = True
+                    break
+            if not found or matched_cluster < 2:
+                return []
+            raw_dir = self._read_chain(matched_cluster)
+            entries = self._parse_dir_entries(raw_dir)
+        return [
+            (name, is_dir, self._fix_cluster(sc), sz)
+            for name, is_dir, sc, sz in entries
+        ]
+
+    def read_path(self, rel_path: str, max_bytes: Optional[int] = None) -> Optional[bytes]:
+        """Read a single file by relative path case-insensitively (or None if missing)."""
+        parts = [p for p in (rel_path or "").replace("\\", "/").split("/") if p]
+        if not parts:
+            return None
+        parent = "/".join(parts[:-1])
+        target_low = parts[-1].lower()
+        for name, is_dir, start_cluster, file_size in self.list_dir(parent):
+            if not is_dir and name.lower() == target_low:
+                if file_size == 0:
+                    return b""
+                want = file_size if max_bytes is None else min(file_size, max_bytes)
+                return self._read_chain(start_cluster, max_size=want)
+        return None
+
+
 def _is_within_dir(target: Path, root: Path, allow_equal: bool = False) -> bool:
     t_norm = os.path.normcase(str(target.resolve()))
     r_norm = os.path.normcase(str(root.resolve()))

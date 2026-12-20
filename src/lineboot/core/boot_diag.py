@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from lineboot.core.fat_reader import StreamFatReader
 from lineboot.core.models import (
     CpuArch,
     PartitionDiagRecord,
@@ -526,7 +527,8 @@ _LOG_SIGNATURES: List[Tuple[str, str, List[str]]] = [
         r"bad shim signature|verification failed|secure boot",
         "Secure Boot 安全启动拦截",
         [
-            "进入目标主机 BIOS/UEFI 设置，关闭 Secure Boot（安全启动）后重试。",
+            "若出现「Verification failed: (0x1A) Security Violation」/「Perform MOK management」，属于 Ventoy 首次证书信任流程（每台电脑只需 1 次）：按回车选 OK → Enroll key from disk → VTOYEFI → ENROLL_THIS_KEY_IN_MOKMANAGER.cer → Continue → Yes → Reboot。",
+            "或者直接进入目标主机 BIOS/UEFI 设置，将 Secure Boot（安全启动）改为 Disabled 并保存重启，再选 Partition 2 进入。",
             "确认使用的是该平台官方原版签名 ISO 镜像。",
         ],
     ),
@@ -682,8 +684,9 @@ def diagnose_partition_record(
             title="尚未收到引导记录（未进入该分区 GRUB）",
             advice=[
                 "若尚未拿去装机，属于正常初始状态；若开机进不去，说明卡在 BIOS/UEFI 阶段：",
-                "① 进入 BIOS 关闭 Secure Boot（安全启动）；② 确认架构匹配（龙芯 3A5000+ 用 loongarch64，华为麒麟用 arm64）；",
-                "③ 改插机箱后置原生 USB 2.0 接口；④ 开机按 F2/F12 手动选择对应 UEFI 启动项。",
+                "① 普通 / 兆芯 x86 电脑请在启动菜单选 Partition 2（VTOYEFI），不要选 Partition 1（数据区）或非 x86 的末尾独立分区；",
+                "② 若选 Partition 2 出现蓝屏「Verification failed: (0x1A) Security Violation」，请录入 VTOYEFI/ENROLL_THIS_KEY_IN_MOKMANAGER.cer 证书，或在 BIOS 中关闭 Secure Boot（安全启动）；",
+                "③ 龙芯 3A5000+ (loongarch64) / 华为麒麟 (arm64) 请在对应真机手动选择该镜像所在的末尾独立 Partition 分区号，并确认已插机箱后置原生 USB 2.0 接口。",
             ],
         )
     return PartitionDiagRecord(
@@ -735,17 +738,32 @@ def collect_usb_diagnostics(backend: DiskBackend, disk_id: str) -> UsbDiagReport
             continue
         env_vars: Dict[str, str] = {}
         p_logs: Dict[str, str] = {}
+        raw_ok = False
         try:
-            mp = backend.mount_partition(disk_id, part.index)
-            try:
-                env_file = mp / GRUBENV_REL
-                if env_file.exists():
-                    env_vars = parse_grubenv_bytes(env_file.read_bytes())
-                p_logs = _read_log_dir(mp)
-            finally:
-                backend.unmount_partition(disk_id, part.index, mp)
+            with backend.open_partition_raw_reader(disk_id, part.index) as raw_fp:
+                reader = StreamFatReader(raw_fp)
+                raw_ok = True
+                env_raw = reader.read_path(GRUBENV_REL, max_bytes=4096)
+                if env_raw:
+                    env_vars = parse_grubenv_bytes(env_raw)
+                for name, is_dir, sc, sz in sorted(reader.list_dir(VENTOY_LOG_DIR), key=lambda x: x[0]):
+                    if not is_dir and name.lower().endswith(".log"):
+                        blob = reader._read_chain(sc, max_size=sz) if sz > 0 else b""
+                        p_logs[name] = blob.decode("utf-8", errors="replace")
         except Exception:
-            continue
+            raw_ok = False
+        if not raw_ok:
+            try:
+                mp = backend.mount_partition(disk_id, part.index)
+                try:
+                    env_file = mp / GRUBENV_REL
+                    if env_file.exists():
+                        env_vars = parse_grubenv_bytes(env_file.read_bytes())
+                    p_logs = _read_log_dir(mp)
+                finally:
+                    backend.unmount_partition(disk_id, part.index, mp)
+            except Exception:
+                continue
         if env_vars or p_logs:
             part_records.append(diagnose_partition_record(part.index, part.name or f"Part{part.index}", env_vars, p_logs))
 

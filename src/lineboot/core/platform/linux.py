@@ -7,10 +7,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
+from lineboot.core.fat_reader import StreamFatReader
 from lineboot.core.iso_inspector import GPT_TYPE_ESP
 from lineboot.core.models import DiskInfo, LocalVolumeInfo, PartitionInfo
 from lineboot.core.platform.base import (
@@ -32,7 +34,7 @@ from lineboot.core.ventoy_native import (
 from lineboot.core.ventoy_provider import VentoyBundle
 
 _CRITICAL_MOUNTS = frozenset({"/", "/boot", "/boot/efi", "/efi", "/home", "/usr", "/var"})
-_CHUNK_SIZE = 4 * 1024 * 1024
+_CHUNK_SIZE = 8 * 1024 * 1024
 
 
 def _parse_swap_devices(swaps_text: str) -> Set[str]:
@@ -393,6 +395,14 @@ class LinuxDiskBackend(DiskBackend):
             self.unmount_partition(disk_id, 2, mp)
 
     def get_vtoyefi_arm64_disabled(self, disk_id: str) -> bool:
+        try:
+            with self.open_partition_raw_reader(disk_id, 2) as raw_fp:
+                reader = StreamFatReader(raw_fp)
+                names = {name.upper() for name, is_dir, _c, _s in reader.list_dir("EFI/BOOT") if not is_dir}
+                if names:
+                    return ("BOOTAA64.EFI.DISABLED" in names) and ("BOOTAA64.EFI" not in names)
+        except Exception:
+            pass
         mp = self.mount_partition(disk_id, 2)
         try:
             efi_dir = mp / "EFI" / "BOOT"
@@ -738,17 +748,23 @@ class LinuxDiskBackend(DiskBackend):
         src = Path(src_path)
         total = src.stat().st_size
         done = 0
+        buf = bytearray(_CHUNK_SIZE)
+        mv = memoryview(buf)
+        last_emit = 0.0
         with src.open("rb") as f_in, open(pdev, "wb") as f_out:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("写入已取消")
-                buf = f_in.read(_CHUNK_SIZE)
-                if not buf:
+                n = f_in.readinto(mv)
+                if not n:
                     break
-                f_out.write(buf)
-                done += len(buf)
+                f_out.write(mv[:n])
+                done += n
                 if progress_cb:
-                    progress_cb(done, total)
+                    now = time.monotonic()
+                    if (now - last_emit) >= 0.05 or done >= total:
+                        progress_cb(done, total)
+                        last_emit = now
             f_out.flush()
             os.fsync(f_out.fileno())
         return done

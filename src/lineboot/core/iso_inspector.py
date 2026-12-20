@@ -3,8 +3,9 @@ from __future__ import annotations
 import io
 import os
 import struct
+import time
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import pycdlib
 
@@ -22,7 +23,7 @@ _LOONGARCH_EFI_NAMES = (
 )
 _ARM64_EFI_NAMES = ("bootaa64.efi", "grubaa64.efi")
 _X86_64_EFI_NAMES = ("bootx64.efi", "grubx64.efi")
-_ISO_EXTRACT_BLOCK = 4 * 1024 * 1024
+_ISO_EXTRACT_BLOCK = 8 * 1024 * 1024
 
 
 class UnsupportedImageError(ValueError):
@@ -79,8 +80,32 @@ def _is_iso_regular_file(child) -> bool:
     return bool(fn()) if callable(fn) else (not child.is_dir())
 
 
-def _iter_iso_entries(iso: pycdlib.PyCdlib) -> Tuple[str, List[Tuple[str, str, int]]]:
-    """Return (mode_kw, [(iso_path, display_rel_path, size_bytes), ...]) for all regular files."""
+def _record_extent_info(child, log_block_size: int) -> Tuple[int, bool]:
+    size = child.get_data_length()
+    if size <= 0:
+        return 0, False
+    if getattr(child, "inode", None) is None:
+        return 0, False
+    try:
+        ext_loc = int(child.extent_location())
+        file_flags = int(getattr(child, "file_flags", 0) or 0)
+        unit_sz = int(getattr(child, "file_unit_size", 0) or 0)
+        gap_sz = int(getattr(child, "interleave_gap_size", 0) or 0)
+    except Exception:
+        return 0, False
+    can_direct = (
+        ext_loc > 0
+        and (file_flags & 0x80) == 0
+        and unit_sz == 0
+        and gap_sz == 0
+    )
+    return (ext_loc * log_block_size) if can_direct else 0, can_direct
+
+
+def _iter_iso_entries_with_extents(
+    iso: pycdlib.PyCdlib,
+) -> Tuple[str, List[Tuple[str, str, int, int, bool]]]:
+    """Walk ISO DirectoryRecord.children directly (O(N)) and expose extent offsets for sequential reads."""
     if iso.has_rock_ridge():
         mode = "rr_path"
     elif iso.has_joliet():
@@ -88,10 +113,38 @@ def _iter_iso_entries(iso: pycdlib.PyCdlib) -> Tuple[str, List[Tuple[str, str, i
     else:
         mode = "iso_path"
 
-    entries: List[Tuple[str, str, int]] = []
+    pvd = getattr(iso, "pvd", None)
+    lbs_attr = getattr(pvd, "log_block_size", 2048) if pvd is not None else 2048
+    log_block_size = int(lbs_attr() if callable(lbs_attr) else lbs_attr) or 2048
 
-    def walk_rr(cur_rr_dir: str, cur_disp_dir: str) -> None:
-        for child in iso.list_children(rr_path=cur_rr_dir):
+    entries: List[Tuple[str, str, int, int, bool]] = []
+    seen_disp: Dict[str, int] = {}
+
+    def _append_file(src_path: str, rel_disp: str, child) -> None:
+        size = child.get_data_length()
+        if size > 0 and getattr(child, "inode", None) is None:
+            return
+        ext_off, can_direct = _record_extent_info(child, log_block_size)
+        key = rel_disp.lower()
+        if key in seen_disp:
+            # Multi-extent / duplicate display path: disable direct extent shortcut for safety
+            prev_idx = seen_disp[key]
+            p_src, p_rel, p_sz, _p_ext, _p_dir = entries[prev_idx]
+            entries[prev_idx] = (p_src, p_rel, p_sz, 0, False)
+            can_direct = False
+            ext_off = 0
+        else:
+            seen_disp[key] = len(entries)
+        entries.append((src_path, rel_disp, size, ext_off, can_direct))
+
+    def _get_children(dir_rec, cur_path: str):
+        ch = getattr(dir_rec, "children", None)
+        if ch is not None:
+            return ch
+        return iso.list_children(**{mode: cur_path})
+
+    def walk_rr(dir_rec, cur_rr_dir: str, cur_disp_dir: str) -> None:
+        for child in _get_children(dir_rec, cur_rr_dir):
             if child.is_dot() or child.is_dotdot() or _is_iso_symlink(child):
                 continue
             disp_name = _strip_iso_version(child.file_identifier().decode("ascii", errors="ignore"))
@@ -106,15 +159,12 @@ def _iter_iso_entries(iso: pycdlib.PyCdlib) -> Tuple[str, List[Tuple[str, str, i
             child_rr_path = (cur_rr_dir.rstrip("/") + "/" + disp_name) if cur_rr_dir != "/" else "/" + disp_name
             rel_disp = f"{cur_disp_dir}/{disp_name}" if cur_disp_dir else disp_name
             if child.is_dir():
-                walk_rr(child_rr_path, rel_disp)
+                walk_rr(child, child_rr_path, rel_disp)
             elif _is_iso_regular_file(child):
-                size = child.get_data_length()
-                if size > 0 and getattr(child, "inode", None) is None:
-                    continue
-                entries.append((child_rr_path, rel_disp, size))
+                _append_file(child_rr_path, rel_disp, child)
 
-    def walk_joliet(cur_j_dir: str, cur_disp_dir: str) -> None:
-        for child in iso.list_children(joliet_path=cur_j_dir):
+    def walk_joliet(dir_rec, cur_j_dir: str, cur_disp_dir: str) -> None:
+        for child in _get_children(dir_rec, cur_j_dir):
             if child.is_dot() or child.is_dotdot() or _is_iso_symlink(child):
                 continue
             raw_name = child.file_identifier()
@@ -125,15 +175,12 @@ def _iter_iso_entries(iso: pycdlib.PyCdlib) -> Tuple[str, List[Tuple[str, str, i
             j_path = (cur_j_dir.rstrip("/") + "/" + name) if cur_j_dir != "/" else "/" + name
             rel_disp = f"{cur_disp_dir}/{name}" if cur_disp_dir else name
             if child.is_dir():
-                walk_joliet(j_path, rel_disp)
+                walk_joliet(child, j_path, rel_disp)
             elif _is_iso_regular_file(child):
-                size = child.get_data_length()
-                if size > 0 and getattr(child, "inode", None) is None:
-                    continue
-                entries.append((j_path, rel_disp, size))
+                _append_file(j_path, rel_disp, child)
 
-    def walk_iso(cur_iso_dir: str, cur_disp_dir: str) -> None:
-        for child in iso.list_children(iso_path=cur_iso_dir):
+    def walk_iso(dir_rec, cur_iso_dir: str, cur_disp_dir: str) -> None:
+        for child in _get_children(dir_rec, cur_iso_dir):
             if child.is_dot() or child.is_dotdot() or _is_iso_symlink(child):
                 continue
             raw_iso_ident = child.file_identifier().decode("ascii", errors="ignore")
@@ -141,20 +188,28 @@ def _iter_iso_entries(iso: pycdlib.PyCdlib) -> Tuple[str, List[Tuple[str, str, i
             disp_name = _strip_iso_version(raw_iso_ident)
             rel_disp = f"{cur_disp_dir}/{disp_name}" if cur_disp_dir else disp_name
             if child.is_dir():
-                walk_iso(child_iso_path, rel_disp)
+                walk_iso(child, child_iso_path, rel_disp)
             elif _is_iso_regular_file(child):
-                size = child.get_data_length()
-                if size > 0 and getattr(child, "inode", None) is None:
-                    continue
-                entries.append((child_iso_path, rel_disp, size))
+                _append_file(child_iso_path, rel_disp, child)
+
+    try:
+        root_rec = iso.get_record(**{mode: "/"})
+    except Exception:
+        root_rec = None
 
     if mode == "rr_path":
-        walk_rr("/", "")
+        walk_rr(root_rec, "/", "")
     elif mode == "joliet_path":
-        walk_joliet("/", "")
+        walk_joliet(root_rec, "/", "")
     else:
-        walk_iso("/", "")
+        walk_iso(root_rec, "/", "")
     return mode, entries
+
+
+def _iter_iso_entries(iso: pycdlib.PyCdlib) -> Tuple[str, List[Tuple[str, str, int]]]:
+    """Return (mode_kw, [(iso_path, display_rel_path, size_bytes), ...]) for all regular files."""
+    mode, full = _iter_iso_entries_with_extents(iso)
+    return mode, [(sp, dr, sz) for sp, dr, sz, _ext, _cd in full]
 
 
 def _read_eltorito_efi_images(iso: pycdlib.PyCdlib) -> List[bytes]:
@@ -437,51 +492,88 @@ def extract_iso_to_dir(
     iso = pycdlib.PyCdlib()
     iso.open(str(iso_path))
     try:
-        mode, entries = _iter_iso_entries(iso)
-        selected: List[Tuple[str, str, int]] = []
-        for src_path, disp_rel, size in entries:
+        mode, entries = _iter_iso_entries_with_extents(iso)
+        selected: List[Tuple[str, str, int, int, bool]] = []
+        for src_path, disp_rel, size, ext_off, can_direct in entries:
             safe_rel = _validate_safe_iso_rel_path(disp_rel)
             if norm_prefixes is not None:
                 low = safe_rel.lower()
                 if not any(low == pf or low.startswith(pf + "/") for pf in norm_prefixes):
                     continue
-            selected.append((src_path, safe_rel, size))
+            selected.append((src_path, safe_rel, size, ext_off, can_direct))
 
-        total_bytes = sum(sz for _sp, _sr, sz in selected)
+        # Sort by physical ISO extent offset ascending for sequential reads
+        selected.sort(key=lambda t: (t[3] if t[4] else (1 << 62)))
+
+        total_bytes = sum(sz for _sp, _sr, sz, _eo, _cd in selected)
         done_bytes = 0
-        for src_path, safe_rel, size in selected:
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("任务已取消")
-            target = (dest_root / safe_rel).resolve()
-            if not _is_within_dir(target, dest_root, allow_equal=False):
-                raise ValueError(f"Unsafe extraction target outside dest_dir: {safe_rel!r}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if size == 0:
-                with target.open("wb"):
-                    pass
+        last_emit = 0.0
+        buf = bytearray(_ISO_EXTRACT_BLOCK)
+        mv = memoryview(buf)
+        with Path(iso_path).open("rb") as raw_fp:
+            for src_path, safe_rel, size, ext_off, can_direct in selected:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("任务已取消")
+                target = (dest_root / safe_rel).resolve()
+                if not _is_within_dir(target, dest_root, allow_equal=False):
+                    raise ValueError(f"Unsafe extraction target outside dest_dir: {safe_rel!r}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if size == 0:
+                    with target.open("wb"):
+                        pass
+                    if progress_cb is not None:
+                        now = time.monotonic()
+                        if (now - last_emit) >= 0.05 or done_bytes >= total_bytes:
+                            progress_cb(done_bytes, total_bytes)
+                            last_emit = now
+                    continue
+                if can_direct and ext_off > 0:
+                    written = 0
+                    raw_fp.seek(ext_off)
+                    with target.open("wb") as out_fp:
+                        while written < size:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InterruptedError("任务已取消")
+                            want = min(_ISO_EXTRACT_BLOCK, size - written)
+                            n = raw_fp.readinto(mv[:want])
+                            if not n:
+                                break
+                            out_fp.write(mv[:n])
+                            written += n
+                            done_bytes += n
+                            if progress_cb is not None:
+                                now = time.monotonic()
+                                if (now - last_emit) >= 0.05 or done_bytes >= total_bytes:
+                                    progress_cb(done_bytes, total_bytes)
+                                    last_emit = now
+                    if written != size:
+                        raise RuntimeError(f"ISO 解压字节数不匹配: {safe_rel} ({written} != {size})")
+                    continue
+                skip_symlink = False
+                try:
+                    with target.open("wb") as out_fp:
+                        iso.get_file_from_iso_fp(
+                            out_fp,
+                            blocksize=_ISO_EXTRACT_BLOCK,
+                            **{mode: src_path},
+                        )
+                except pycdlib.pycdlibexception.PyCdlibInvalidInput as exc:
+                    if "symlink" in str(exc).lower():
+                        skip_symlink = True
+                    else:
+                        raise
+                if skip_symlink:
+                    if target.exists():
+                        target.unlink()
+                    continue
+                done_bytes += target.stat().st_size
                 if progress_cb is not None:
-                    progress_cb(done_bytes, total_bytes)
-                continue
-            skip_symlink = False
-            try:
-                with target.open("wb") as out_fp:
-                    iso.get_file_from_iso_fp(
-                        out_fp,
-                        blocksize=_ISO_EXTRACT_BLOCK,
-                        **{mode: src_path},
-                    )
-            except pycdlib.pycdlibexception.PyCdlibInvalidInput as exc:
-                if "symlink" in str(exc).lower():
-                    skip_symlink = True
-                else:
-                    raise
-            if skip_symlink:
-                if target.exists():
-                    target.unlink()
-                continue
-            done_bytes += target.stat().st_size
-            if progress_cb is not None:
-                progress_cb(done_bytes, total_bytes)
+                    now = time.monotonic()
+                    if (now - last_emit) >= 0.05 or done_bytes >= total_bytes:
+                        progress_cb(done_bytes, total_bytes)
+                        last_emit = now
+        if progress_cb is not None:
+            progress_cb(done_bytes, total_bytes)
         return done_bytes
     finally:
         iso.close()

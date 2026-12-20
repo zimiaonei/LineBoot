@@ -117,6 +117,11 @@ class ClonePanel(QtWidgets.QWidget):
         val = self.master_combo.currentData()
         return str(val or "")
 
+    def set_master_loading(self, message: str = "正在读取母盘分区结构与主区文件清单…") -> None:
+        self._summary = None
+        self.summary_lbl.setText(message)
+        self.summary_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+
     def set_master_summary(self, summary: Optional[MasterDiskSummary], error: str = "") -> None:
         self._summary = summary
         if error:

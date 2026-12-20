@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from lineboot.core.backup_manager import scan_disk_data
+from lineboot.core.boot_diag import clear_usb_boot_logs, collect_usb_diagnostics
+from lineboot.core.boot_guide import (
+    UsbBootGuide,
+    build_boot_guide_from_master_summary,
+    build_boot_guide_from_plan,
+)
 from lineboot.core.clone_engine import MasterCloneEngine, inspect_master_disk
 from lineboot.core.disk_manager import IncrementalUsbManager, inspect_managed_disk
 from lineboot.core.flash_engine import MixFlashEngine
@@ -33,6 +40,7 @@ from lineboot.core.ventoy_provider import (
 )
 from lineboot.ui.icons import make_line_icon
 from lineboot.ui.qt_compat import (
+    CONN_QUEUED,
     CURSOR_POINTING_HAND,
     DIALOG_ACCEPTED,
     FRAME_NO,
@@ -53,6 +61,7 @@ from lineboot.ui.theme import (
     format_bytes_gb,
 )
 from lineboot.ui.widgets.backup_dialog import BackupDialog
+from lineboot.ui.widgets.boot_guide_dialog import BootGuideDialog
 from lineboot.ui.widgets.clone_panel import ClonePanel
 from lineboot.ui.widgets.diag_panel import DiagPanel
 from lineboot.ui.widgets.disk_grid import DiskGridWidget
@@ -85,8 +94,26 @@ class _TaskWorker(QtCore.QObject):
             self.finished.emit({})
 
 
+class _BgWorker(QtCore.QObject):
+    succeeded = Signal(str, int, object)
+    failed = Signal(str, int, str)
+
+    def __init__(self, key: str, seq: int, fn) -> None:
+        super().__init__()
+        self._key = key
+        self._seq = seq
+        self._fn = fn
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            self.succeeded.emit(self._key, self._seq, self._fn())
+        except Exception as exc:
+            self.failed.emit(self._key, self._seq, str(exc))
+
+
 class MainWindow(QtWidgets.QMainWindow):
-    """LineBoot main window: minimalist line-art dual-tab (Mix-Flash & Master Clone)."""
+    """LineBoot main window: minimalist line-art multi-tab workspace."""
 
     def __init__(
         self,
@@ -94,6 +121,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ventoy_bundle: Optional[VentoyBundle] = None,
         config_path: Optional[Path] = None,
         is_mock: bool = False,
+        async_io: Optional[bool] = None,
         parent: Optional[QtWidgets.QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -102,12 +130,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.config = load_app_config(config_path)
         self.ventoy_bundle = ventoy_bundle or find_ventoy_bundle(config_path=config_path)
         self.is_mock = is_mock
+        self._async_io = (not is_mock) if async_io is None else bool(async_io)
 
         self._images: List[IsoInfo] = []
         self._mode_overrides: Dict[str, TailWriteMode] = {}
         self._disks: List[DiskInfo] = []
         self._scan_reports: Dict[str, DiskScanReport] = {}
         self._current_plan: Optional[DiskLayoutPlan] = None
+        self._last_flash_plan: Optional[DiskLayoutPlan] = None
+        self._last_clone_summary: Optional[MasterDiskSummary] = None
+        self.show_completion_guide_dialog: bool = True
         self._master_summary: Optional[MasterDiskSummary] = None
         self._managed_info: Optional[ManagedDiskInfo] = None
         self._active_tab = 0  # 0 = mix flash, 1 = clone, 2 = diag, 3 = manage
@@ -115,9 +147,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pending_manage_refresh = False
         self._clear_manage_queue_on_done = False
         self._busy = False
+        self._refreshing_disks = False
         self._cancel_event = threading.Event()
         self._worker_thread: Optional[QtCore.QThread] = None
         self._worker_obj: Optional[_TaskWorker] = None
+        self._bg_seq: Dict[str, int] = {}
+        self._bg_callbacks: Dict[tuple, tuple] = {}
+        self._bg_threads: List[QtCore.QThread] = []
+        self._bg_workers: List[QtCore.QObject] = []
 
         title_suffix = "（演练模式）" if is_mock else ""
         self.setWindowTitle(f"LineBoot · 全场景装机盘工具{title_suffix}")
@@ -231,14 +268,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack.addWidget(self.clone_panel)
 
         self.diag_panel = DiagPanel(self.backend)
+        self.diag_panel.use_external_runner = self._async_io
         self.diag_panel.refreshRequested.connect(self.refresh_disks)
+        self.diag_panel.readRequested.connect(self._on_diag_read_requested)
+        self.diag_panel.clearRequested.connect(self._on_diag_clear_requested)
         self.diag_panel.disk_combo.currentIndexChanged.connect(lambda _i: self._update_bottom_bar())
         self.stack.addWidget(self.diag_panel)
 
         self.manage_panel = ManagePanel()
+        self.manage_panel.use_external_image_loader = self._async_io
         self.manage_panel.refreshRequested.connect(self.refresh_disks)
         self.manage_panel.diskChanged.connect(self._on_manage_disk_changed)
         self.manage_panel.queueChanged.connect(self._update_bottom_bar)
+        self.manage_panel.addImagesRequested.connect(self._on_manage_add_images)
         self.manage_panel.deleteTailRequested.connect(self._on_manage_delete_tail)
         self.manage_panel.deleteVentoyFileRequested.connect(self._on_manage_delete_ventoy_file)
         self.manage_panel.reclaimGapRequested.connect(self._on_manage_reclaim_gap)
@@ -323,6 +365,11 @@ class MainWindow(QtWidgets.QMainWindow):
         h2.addWidget(t2)
         h2.addWidget(self.ruler_sub)
         h2.addStretch(1)
+        self.mix_guide_btn = QtWidgets.QPushButton("上机引导对照")
+        self.mix_guide_btn.setCursor(CURSOR_POINTING_HAND)
+        self.mix_guide_btn.setEnabled(False)
+        self.mix_guide_btn.clicked.connect(self.open_plan_boot_guide)
+        h2.addWidget(self.mix_guide_btn)
         layout.addLayout(h2)
 
         self.ruler = PartitionRulerWidget()
@@ -386,6 +433,69 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ventoy_pill.style().unpolish(self.ventoy_pill)
         self.ventoy_pill.style().polish(self.ventoy_pill)
 
+    @Slot(str, int, object)
+    def _on_bg_succeeded(self, key: str, seq: int, result: object) -> None:
+        callbacks = self._bg_callbacks.pop((key, seq), None)
+        if callbacks is None or self._bg_seq.get(key) != seq:
+            return
+        on_success, _on_error = callbacks
+        if on_success is not None:
+            on_success(result)
+
+    @Slot(str, int, str)
+    def _on_bg_failed(self, key: str, seq: int, msg: str) -> None:
+        callbacks = self._bg_callbacks.pop((key, seq), None)
+        if callbacks is None or self._bg_seq.get(key) != seq:
+            return
+        _on_success, on_error = callbacks
+        if on_error is not None:
+            on_error(msg)
+
+    @Slot()
+    def _prune_finished_bg_threads(self) -> None:
+        for t, w in list(zip(self._bg_threads, self._bg_workers)):
+            if not t.isRunning():
+                if t in self._bg_threads:
+                    self._bg_threads.remove(t)
+                if w in self._bg_workers:
+                    self._bg_workers.remove(w)
+                w.deleteLater()
+                t.deleteLater()
+
+    def _run_bg(self, key: str, fn, on_success, on_error=None, sync: bool = False) -> None:
+        seq = self._bg_seq.get(key, 0) + 1
+        self._bg_seq[key] = seq
+        if sync or not self._async_io:
+            try:
+                res = fn()
+            except Exception as exc:
+                if on_error is not None:
+                    on_error(str(exc))
+                return
+            on_success(res)
+            return
+
+        self._bg_callbacks[(key, seq)] = (on_success, on_error)
+        thread = QtCore.QThread(self)
+        worker = _BgWorker(key, seq, fn)
+        worker.moveToThread(thread)
+        self._bg_threads.append(thread)
+        self._bg_workers.append(worker)
+
+        thread.started.connect(worker.run)
+        worker.succeeded.connect(self._on_bg_succeeded, CONN_QUEUED)
+        worker.failed.connect(self._on_bg_failed, CONN_QUEUED)
+        worker.succeeded.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(self._prune_finished_bg_threads, CONN_QUEUED)
+        thread.start()
+
+    def _set_refresh_buttons_enabled(self, enabled: bool) -> None:
+        self.refresh_btn.setEnabled(enabled)
+        self.clone_panel.refresh_btn.setEnabled(enabled)
+        self.diag_panel.refresh_btn.setEnabled(enabled)
+        self.manage_panel.refresh_btn.setEnabled(enabled)
+
     def _pick_images_dialog(self) -> None:
         files, _flt = QtWidgets.QFileDialog.getOpenFileNames(
             self,
@@ -398,26 +508,117 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def add_image_paths(self, paths: List[Path]) -> None:
         existing = {str(i.path.resolve()).lower() for i in self._images}
+        todo: List[Path] = []
         for p in paths:
             try:
                 key = str(Path(p).resolve()).lower()
                 if key in existing:
                     continue
-                info = inspect_image(Path(p))
-                self._images.append(info)
                 existing.add(key)
-                self.log_drawer.append_log(
-                    f"已识别镜像: {info.filename} [{info.arch.display_label} / {'Ventoy主区' if info.zone == Zone.VENTOY else '末尾独立分区'} / {format_bytes_gb(info.total_size)}]"
-                )
-            except UnsupportedImageError as exc:
-                self.log_drawer.append_log(f"不支持的镜像 {p.name}: {exc}")
-                QtWidgets.QMessageBox.warning(self, "不支持的镜像", f"{p.name}\n\n{exc}")
+                todo.append(Path(p))
             except Exception as exc:
                 self.log_drawer.append_log(f"读取镜像失败 {p.name}: {exc}")
                 QtWidgets.QMessageBox.warning(self, "读取镜像失败", f"{p.name}\n\n{exc}")
+        if not todo:
+            return
 
-        self.image_list.set_images(self._images, self._mode_overrides)
-        self._recompute_plan()
+        def _work():
+            infos: List[IsoInfo] = []
+            errs: List[tuple] = []
+
+            def _inspect_one(p: Path):
+                try:
+                    return ("ok", inspect_image(p))
+                except UnsupportedImageError as exc:
+                    return ("err", ("不支持的镜像", p.name, str(exc)))
+                except Exception as exc:
+                    return ("err", ("读取镜像失败", p.name, str(exc)))
+
+            if len(todo) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
+                    outcomes = list(pool.map(_inspect_one, todo))
+            else:
+                outcomes = [_inspect_one(p) for p in todo]
+            for kind, payload in outcomes:
+                if kind == "ok":
+                    infos.append(payload)
+                else:
+                    errs.append(payload)
+            return infos, errs
+
+        def _done(result) -> None:
+            infos, errs = result
+            self.add_img_btn.setEnabled(not self._busy)
+            known = {str(i.path.resolve()).lower() for i in self._images}
+            for info in infos:
+                key = str(info.path.resolve()).lower()
+                if key in known:
+                    continue
+                self._images.append(info)
+                known.add(key)
+                self.log_drawer.append_log(
+                    f"已识别镜像: {info.filename} [{info.arch.display_label} / {'Ventoy主区' if info.zone == Zone.VENTOY else '末尾独立分区'} / {format_bytes_gb(info.total_size)}]"
+                )
+            for title, fname, msg in errs:
+                self.log_drawer.append_log(f"{title} {fname}: {msg}")
+                QtWidgets.QMessageBox.warning(self, title, f"{fname}\n\n{msg}")
+            self.image_list.set_images(self._images, self._mode_overrides)
+            self._recompute_plan()
+
+        def _err(msg: str) -> None:
+            self.add_img_btn.setEnabled(not self._busy)
+            self.log_drawer.append_log(f"解析镜像失败: {msg}")
+            self._update_bottom_bar()
+
+        if self._async_io:
+            self.add_img_btn.setEnabled(False)
+            self.summary_lbl.setText(f"正在后台解析 {len(todo)} 个镜像…")
+        self._run_bg("mix_add_images", _work, _done, _err)
+
+    def _on_manage_add_images(self, paths: List[Path]) -> None:
+        if not paths:
+            return
+
+        def _work():
+            infos: List[IsoInfo] = []
+            errs: List[tuple] = []
+            p_list = [Path(p) for p in paths]
+
+            def _inspect_one(p: Path):
+                try:
+                    return ("ok", inspect_image(p))
+                except UnsupportedImageError as exc:
+                    return ("err", (p.name, str(exc)))
+                except Exception as exc:
+                    return ("err", (p.name, str(exc)))
+
+            if len(p_list) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(p_list))) as pool:
+                    outcomes = list(pool.map(_inspect_one, p_list))
+            else:
+                outcomes = [_inspect_one(p) for p in p_list]
+            for kind, payload in outcomes:
+                if kind == "ok":
+                    infos.append(payload)
+                else:
+                    errs.append(payload)
+            return infos, errs
+
+        def _done(result) -> None:
+            infos, errs = result
+            self.manage_panel.add_img_btn.setEnabled(not self._busy)
+            self.manage_panel.append_inspected_images(infos, errors=errs)
+            self._update_bottom_bar()
+
+        def _err(msg: str) -> None:
+            self.manage_panel.add_img_btn.setEnabled(not self._busy)
+            self.log_drawer.append_log(f"解析追加镜像失败: {msg}")
+            self._update_bottom_bar()
+
+        if self._async_io:
+            self.manage_panel.add_img_btn.setEnabled(False)
+            self.summary_lbl.setText(f"正在后台解析 {len(paths)} 个追加镜像…")
+        self._run_bg("manage_add_images", _work, _done, _err)
 
     def _on_zone_toggled(self, iso: IsoInfo) -> None:
         if not iso.allow_zone_switch:
@@ -435,31 +636,57 @@ class MainWindow(QtWidgets.QMainWindow):
         iso.custom_label = new_label
         self._recompute_plan()
 
-    def refresh_disks(self) -> None:
-        try:
-            self._disks = self.backend.list_usb_disks()
-        except Exception as exc:
-            self._disks = []
-            self.log_drawer.append_log(f"枚举 U 盘失败: {exc}")
+    def refresh_disks(self, sync: bool = False) -> None:
+        if self._busy:
+            return
+        self._refreshing_disks = True
+        if not sync and self._async_io:
+            self._set_refresh_buttons_enabled(False)
+            self.summary_lbl.setText("正在后台扫描 U 盘…")
+            self.primary_btn.setEnabled(False)
 
-        self._scan_reports = {}
-        for disk in self._disks:
+        def _work():
+            errors: List[str] = []
             try:
-                self._scan_reports[disk.disk_id] = scan_disk_data(self.backend, disk)
+                disks = self.backend.list_usb_disks()
             except Exception as exc:
-                self.log_drawer.append_log(f"扫描 {disk.model} 失败: {exc}")
+                return [], {}, [f"枚举 U 盘失败: {exc}"]
+            reports: Dict[str, DiskScanReport] = {}
+            for disk in disks:
+                try:
+                    reports[disk.disk_id] = scan_disk_data(self.backend, disk)
+                except Exception as exc:
+                    errors.append(f"扫描 {disk.model} 失败: {exc}")
+            return disks, reports, errors
 
-        self._recompute_plan()
-        self.clone_panel.set_disks(self._disks, self._scan_reports)
-        self.diag_panel.set_disks(self._disks)
-        self.manage_panel.set_disks(self._disks)
-        cur_mid = self.manage_panel.current_disk_id()
-        if cur_mid:
-            self._on_manage_disk_changed(cur_mid)
-        else:
-            self._managed_info = None
-            self.manage_panel.set_managed_info(None)
-        self.log_drawer.append_log(f"已刷新 U 盘列表：发现 {len(self._disks)} 个安全可移动设备")
+        def _done(result) -> None:
+            disks, reports, errors = result
+            self._refreshing_disks = False
+            self._set_refresh_buttons_enabled(not self._busy)
+            self._disks = disks
+            self._scan_reports = reports
+            for err in errors:
+                self.log_drawer.append_log(err)
+            self._recompute_plan()
+            self.clone_panel.set_disks(self._disks, self._scan_reports)
+            self.diag_panel.set_disks(self._disks)
+            self.manage_panel.set_disks(self._disks)
+            cur_mid = self.manage_panel.current_disk_id()
+            if cur_mid:
+                self._on_manage_disk_changed(cur_mid)
+            else:
+                self._managed_info = None
+                self.manage_panel.set_managed_info(None)
+            self.log_drawer.append_log(f"已刷新 U 盘列表：发现 {len(self._disks)} 个安全可移动设备")
+            self._update_bottom_bar()
+
+        def _err(msg: str) -> None:
+            self._refreshing_disks = False
+            self._set_refresh_buttons_enabled(not self._busy)
+            self.log_drawer.append_log(f"枚举 U 盘失败: {msg}")
+            self._update_bottom_bar()
+
+        self._run_bg("refresh_disks", _work, _done, _err, sync=sync)
 
     def _selected_mix_disk_ids(self) -> List[str]:
         return self.disk_grid.selected_disk_ids()
@@ -488,6 +715,7 @@ class MainWindow(QtWidgets.QMainWindow):
             plan = None
         self._current_plan = plan
         self.ruler.set_plan(plan)
+        self.mix_guide_btn.setEnabled(plan is not None)
 
         if plan is not None:
             self.ruler_sub.setText(f"·  GPT · 按 {format_bytes_gb(preview_size)} 盘实时推演（点击末尾分区可重命名）")
@@ -521,38 +749,128 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             self._current_plan = plan
             self.ruler.set_plan(plan)
+            self.mix_guide_btn.setEnabled(True)
             self.ruler_sub.setText(f"·  GPT · 按 {format_bytes_gb(preview_size)} 盘实时推演（点击末尾分区可重命名）")
+        else:
+            self.mix_guide_btn.setEnabled(False)
         self._update_bottom_bar()
+
+    def open_plan_boot_guide(self) -> None:
+        if self._current_plan is None:
+            return
+        guide = build_boot_guide_from_plan(self._current_plan, disk_title="当前混刷方案预览")
+        dlg = BootGuideDialog(
+            guide,
+            title="上机引导对照 · BIOS 分区号说明",
+            subtitle="制作完成后开机按 F8 / F11 / F12 时，请按下表分区号选择（含 Secure Boot / MOK 提示）",
+            icon_name="shield",
+            parent=self,
+        )
+        dlg.setStyleSheet(self.styleSheet())
+        exec_dialog(dlg)
 
     def _on_master_changed(self, master_id: str) -> None:
         if not master_id:
+            self._bg_seq["master_inspect"] = self._bg_seq.get("master_inspect", 0) + 1
             self._master_summary = None
             self.clone_panel.set_master_summary(None)
             self._update_bottom_bar()
             return
-        try:
-            summary = inspect_master_disk(self.backend, master_id)
+        if self._async_io:
+            self._master_summary = None
+            self.clone_panel.set_master_loading()
+            self._update_bottom_bar()
+
+        def _done(summary: MasterDiskSummary) -> None:
             self._master_summary = summary
             self.clone_panel.set_master_summary(summary)
-        except Exception as exc:
+            self._update_bottom_bar()
+
+        def _err(msg: str) -> None:
             self._master_summary = None
-            self.clone_panel.set_master_summary(None, error=str(exc))
-        self._update_bottom_bar()
+            self.clone_panel.set_master_summary(None, error=msg)
+            self._update_bottom_bar()
+
+        self._run_bg(
+            "master_inspect",
+            lambda: inspect_master_disk(self.backend, master_id),
+            _done,
+            _err,
+        )
 
     def _on_manage_disk_changed(self, disk_id: str) -> None:
         if not disk_id:
+            self._bg_seq["manage_inspect"] = self._bg_seq.get("manage_inspect", 0) + 1
             self._managed_info = None
             self.manage_panel.set_managed_info(None)
             self._update_bottom_bar()
             return
-        try:
-            info = inspect_managed_disk(self.backend, disk_id)
+        if self._async_io:
+            self._managed_info = None
+            self.manage_panel.set_loading()
+            self._update_bottom_bar()
+
+        def _done(info: ManagedDiskInfo) -> None:
             self._managed_info = info
             self.manage_panel.set_managed_info(info)
-        except Exception as exc:
+            self._update_bottom_bar()
+
+        def _err(msg: str) -> None:
             self._managed_info = None
-            self.manage_panel.set_managed_info(None, error=str(exc))
-        self._update_bottom_bar()
+            self.manage_panel.set_managed_info(None, error=msg)
+            self._update_bottom_bar()
+
+        self._run_bg(
+            "manage_inspect",
+            lambda: inspect_managed_disk(self.backend, disk_id),
+            _done,
+            _err,
+        )
+
+    def _on_diag_read_requested(self, disk_id: str) -> None:
+        if not disk_id:
+            return
+        self.diag_panel.set_loading("正在后台扫描 Ventoy 主区与末尾隐藏 ESP 分区日志…")
+
+        def _done(report) -> None:
+            self.diag_panel.render_report(report)
+            self.log_drawer.append_log(f"已完成日志诊断：{report.disk.model}")
+            self._update_bottom_bar()
+
+        def _err(msg: str) -> None:
+            self.diag_panel.show_error(msg)
+            self.log_drawer.append_log(f"读取诊断日志失败：{msg}")
+            self._update_bottom_bar()
+
+        self._run_bg(
+            "diag_read",
+            lambda: collect_usb_diagnostics(self.backend, disk_id),
+            _done,
+            _err,
+        )
+
+    def _on_diag_clear_requested(self, disk_id: str) -> None:
+        if not disk_id:
+            return
+        self.diag_panel.set_loading("正在后台清理并重置引导日志…")
+
+        def _work():
+            count = clear_usb_boot_logs(self.backend, disk_id)
+            report = collect_usb_diagnostics(self.backend, disk_id)
+            return count, report
+
+        def _done(result) -> None:
+            count, report = result
+            self.log_drawer.append_log(f"已清理并重置 {count} 项日志/状态记录")
+            self.diag_panel.render_report(report)
+            self._update_bottom_bar()
+
+        def _err(msg: str) -> None:
+            self.diag_panel.show_error(msg)
+            self.log_drawer.append_log(f"清理诊断日志失败：{msg}")
+            self._update_bottom_bar()
+
+        self._run_bg("diag_read", _work, _done, _err)
 
     def _on_manage_delete_tail(self, disk_id: str, item_id: str, reclaim_if_adjacent: bool) -> None:
         if self._busy:
@@ -611,6 +929,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cancel_btn.show()
             return
         self.cancel_btn.hide()
+        if self._refreshing_disks:
+            self.summary_lbl.setText("正在后台扫描 U 盘…")
+            self.primary_btn.setEnabled(False)
+            return
 
         if self._active_tab == 0:
             self.primary_btn.setText("开始一键混刷 →")
@@ -687,9 +1009,44 @@ class MainWindow(QtWidgets.QMainWindow):
             return None
         return dlg.get_decision()
 
+    def _confirm_backup_and_run(self, target_ids: List[str], on_decision) -> None:
+        reports = [
+            self._scan_reports[did]
+            for did in target_ids
+            if did in self._scan_reports
+        ]
+        if not any(r.needs_confirmation for r in reports):
+            on_decision(BackupDecision(mode="none"))
+            return
+        if self._async_io:
+            self.primary_btn.setEnabled(False)
+            self.summary_lbl.setText("正在后台扫描本机可备份磁盘…")
+
+        def _open_dlg(local_vols) -> None:
+            self._update_bottom_bar()
+            dlg = BackupDialog(reports, local_vols, parent=self)
+            if exec_dialog(dlg) != DIALOG_ACCEPTED:
+                return
+            on_decision(dlg.get_decision())
+
+        def _err(msg: str) -> None:
+            self.log_drawer.append_log(f"枚举本机备份卷失败: {msg}")
+            _open_dlg([])
+
+        self._run_bg(
+            "backup_vols",
+            lambda: self.backend.list_local_backup_volumes(),
+            _open_dlg,
+            _err,
+        )
+
     def _on_primary_clicked(self) -> None:
         if self._active_tab == 2:
-            self.diag_panel.read_current_disk()
+            did = self.diag_panel.current_disk_id()
+            if self._async_io:
+                self._on_diag_read_requested(did)
+            else:
+                self.diag_panel.read_current_disk()
             return
         if self._active_tab == 3:
             disk_id = self.manage_panel.current_disk_id()
@@ -727,56 +1084,65 @@ class MainWindow(QtWidgets.QMainWindow):
             disk_ids = self._selected_mix_disk_ids()
             if not disk_ids or not self._images:
                 return
-            decision = self._confirm_backup_for(disk_ids)
-            if decision is None:
-                return
             images_copy = list(self._images)
             bundle = self.ventoy_bundle
             workers = int(self.config.get("max_workers", 4))
             shield = bool(self.config.get("shield_vtoyefi_arm64", True))
             boot_log = bool(self.config.get("enable_boot_logging", True))
             overrides = dict(self._mode_overrides)
-            self._cancel_event.clear()
+            self._last_flash_plan = self._current_plan or plan_disk_layout(
+                images_copy,
+                disk_size_bytes=self._preview_disk_size(),
+                shield_vtoyefi_arm64=shield,
+                mode_overrides=overrides,
+            )
 
-            def _job(progress_cb, log_cb):
-                eng = MixFlashEngine(self.backend, bundle, max_workers=workers)
-                return eng.run(
-                    disk_ids=disk_ids,
-                    images=images_copy,
-                    backup_decision=decision,
-                    shield_vtoyefi_arm64=shield,
-                    mode_overrides=overrides,
-                    progress_cb=progress_cb,
-                    log_cb=log_cb,
-                    cancel_event=self._cancel_event,
-                    enable_boot_logging=boot_log,
-                )
+            def _start_mix(decision: BackupDecision) -> None:
+                self._cancel_event.clear()
 
-            self._start_worker(_job, target_tab=0)
+                def _job(progress_cb, log_cb):
+                    eng = MixFlashEngine(self.backend, bundle, max_workers=workers)
+                    return eng.run(
+                        disk_ids=disk_ids,
+                        images=images_copy,
+                        backup_decision=decision,
+                        shield_vtoyefi_arm64=shield,
+                        mode_overrides=overrides,
+                        progress_cb=progress_cb,
+                        log_cb=log_cb,
+                        cancel_event=self._cancel_event,
+                        enable_boot_logging=boot_log,
+                    )
+
+                self._start_worker(_job, target_tab=0)
+
+            self._confirm_backup_and_run(disk_ids, _start_mix)
         else:
             mid = self.clone_panel.current_master_id()
             tids = self.clone_panel.selected_target_ids()
             if not mid or not tids:
                 return
-            decision = self._confirm_backup_for(tids)
-            if decision is None:
-                return
             bundle = self.ventoy_bundle
             workers = int(self.config.get("max_workers", 4))
-            self._cancel_event.clear()
+            self._last_clone_summary = self._master_summary
 
-            def _job(progress_cb, log_cb):
-                eng = MasterCloneEngine(self.backend, bundle, max_workers=workers)
-                return eng.run(
-                    master_disk_id=mid,
-                    target_disk_ids=tids,
-                    backup_decision=decision,
-                    progress_cb=progress_cb,
-                    log_cb=log_cb,
-                    cancel_event=self._cancel_event,
-                )
+            def _start_clone(decision: BackupDecision) -> None:
+                self._cancel_event.clear()
 
-            self._start_worker(_job, target_tab=1)
+                def _job(progress_cb, log_cb):
+                    eng = MasterCloneEngine(self.backend, bundle, max_workers=workers)
+                    return eng.run(
+                        master_disk_id=mid,
+                        target_disk_ids=tids,
+                        backup_decision=decision,
+                        progress_cb=progress_cb,
+                        log_cb=log_cb,
+                        cancel_event=self._cancel_event,
+                    )
+
+                self._start_worker(_job, target_tab=1)
+
+            self._confirm_backup_and_run(tids, _start_clone)
 
     def _start_worker(self, fn, target_tab: int = 0) -> None:
         self._busy = True
@@ -785,16 +1151,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.clone_panel.set_busy(True)
         self.manage_panel.set_busy(True)
         self.add_img_btn.setEnabled(False)
-        self.refresh_btn.setEnabled(False)
+        self._set_refresh_buttons_enabled(False)
         self._update_bottom_bar()
 
         thread = QtCore.QThread(self)
         worker = _TaskWorker(fn)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(self._on_worker_progress)
-        worker.log.connect(self.log_drawer.append_log)
-        worker.finished.connect(self._on_worker_finished)
+        worker.progress.connect(self._on_worker_progress, CONN_QUEUED)
+        worker.log.connect(self.log_drawer.append_log, CONN_QUEUED)
+        worker.finished.connect(self._on_worker_finished, CONN_QUEUED)
         worker.finished.connect(thread.quit)
         self._worker_thread = thread
         self._worker_obj = worker
@@ -816,7 +1182,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.clone_panel.set_busy(False)
         self.manage_panel.set_busy(False)
         self.add_img_btn.setEnabled(True)
-        self.refresh_btn.setEnabled(True)
+        self._set_refresh_buttons_enabled(True)
         done_cnt = sum(1 for r in results.values() if r.status == TaskStatus.DONE)
         fail_cnt = sum(1 for r in results.values() if r.status == TaskStatus.FAILED)
         self.log_drawer.append_log(f"批次结束：成功 {done_cnt} 盘，失败 {fail_cnt} 盘")
@@ -825,8 +1191,48 @@ class MainWindow(QtWidgets.QMainWindow):
             if self._clear_manage_queue_on_done and fail_cnt == 0 and done_cnt > 0:
                 self.manage_panel.clear_queue()
             self._clear_manage_queue_on_done = False
-            self.refresh_disks()
+        self.refresh_disks()
         self._update_bottom_bar()
+
+        if done_cnt > 0:
+            guide: Optional[UsbBootGuide] = None
+            dlg_title = ""
+            dlg_sub = ""
+            if self._worker_tab == 0 and self._last_flash_plan is not None:
+                guide = build_boot_guide_from_plan(
+                    self._last_flash_plan,
+                    disk_title=f"本次混刷完成（成功 {done_cnt} 盘）",
+                )
+                dlg_title = "制盘完成 · 上机引导指引"
+                dlg_sub = (
+                    f"已成功制作 {done_cnt} 块 U 盘（失败 {fail_cnt} 盘）"
+                    " · 开机按 F8 / F11 / F12 按下表选择分区号"
+                )
+            elif self._worker_tab == 1 and self._last_clone_summary is not None:
+                guide = build_boot_guide_from_master_summary(self._last_clone_summary)
+                dlg_title = "克隆完成 · 上机引导指引"
+                dlg_sub = (
+                    f"已成功克隆 {done_cnt} 块 U 盘（失败 {fail_cnt} 盘）"
+                    " · 开机按 F8 / F11 / F12 按下表选择分区号"
+                )
+            if guide is not None:
+                bootable_desc = "；".join(
+                    f"Partition {r.part_index}={r.name}({r.target_machine})"
+                    for r in guide.rows
+                    if r.is_bootable
+                )
+                if bootable_desc:
+                    self.log_drawer.append_log(f"上机引导对照：{bootable_desc}")
+                if self.show_completion_guide_dialog:
+                    dlg = BootGuideDialog(
+                        guide,
+                        title=dlg_title,
+                        subtitle=dlg_sub,
+                        icon_name="check",
+                        parent=self,
+                    )
+                    dlg.setStyleSheet(self.styleSheet())
+                    exec_dialog(dlg)
 
     def _request_cancel(self) -> None:
         self._cancel_event.set()
@@ -842,8 +1248,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self._recompute_plan()
 
     def closeEvent(self, event) -> None:
+        for k in list(self._bg_seq.keys()):
+            self._bg_seq[k] = self._bg_seq[k] + 1
+        self._bg_callbacks.clear()
         if self._worker_thread is not None and self._worker_thread.isRunning():
             self._cancel_event.set()
             self._worker_thread.quit()
             self._worker_thread.wait(3000)
+        for t in list(self._bg_threads):
+            if t.isRunning():
+                t.quit()
+                t.wait(3000)
         event.accept()

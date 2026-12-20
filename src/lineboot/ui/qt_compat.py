@@ -92,6 +92,7 @@ MSG_WARNING = _enum(QtWidgets.QMessageBox, "Icon", "Warning")
 MSG_INFO = _enum(QtWidgets.QMessageBox, "Icon", "Information")
 MSG_YES = _enum(QtWidgets.QMessageBox, "StandardButton", "Yes")
 MSG_NO = _enum(QtWidgets.QMessageBox, "StandardButton", "No")
+CONN_QUEUED = _enum(Qt, "ConnectionType", "QueuedConnection")
 
 
 def enable_high_dpi() -> None:

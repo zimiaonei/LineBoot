@@ -47,6 +47,14 @@ QDialog QFrame#CardWarn {{
     background-color: {BG_WARN_TINT};
 }}
 
+QDialog QFrame#Card {{
+    background-color: {BG_CARD};
+}}
+
+QDialog QFrame#ImageRow {{
+    background-color: {BG_CARD};
+}}
+
 QDialog QLineEdit, QDialog QComboBox, QDialog QSpinBox, QDialog QPushButton {{
     background-color: {BG_CARD};
 }}

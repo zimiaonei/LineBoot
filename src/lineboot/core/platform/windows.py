@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 from contextlib import contextmanager
 
-from lineboot.core.fat_reader import format_fat32_stream
+from lineboot.core.fat_reader import StreamFatReader, format_fat32_stream
 from lineboot.core.iso_inspector import GPT_TYPE_ESP
 from lineboot.core.models import DiskInfo, LocalVolumeInfo, PartitionInfo
 from lineboot.core.platform.base import (
@@ -27,6 +28,7 @@ from lineboot.core.ventoy_native import (
     SECTOR_SIZE,
     VTOYEFI_SECTORS,
     guid_str_to_mixed_endian_bytes,
+    mixed_endian_bytes_to_guid_str,
 )
 from lineboot.core.ventoy_provider import VentoyBundle
 
@@ -39,11 +41,16 @@ OPEN_EXISTING = 3
 IOCTL_DISK_GET_DRIVE_LAYOUT_EX = 0x00070050
 IOCTL_DISK_SET_DRIVE_LAYOUT_EX = 0x0007C054
 IOCTL_DISK_UPDATE_PROPERTIES = 0x00070140
+IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C
+IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000
+IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
 FSCTL_LOCK_VOLUME = 0x00090018
 FSCTL_UNLOCK_VOLUME = 0x0009001C
 FSCTL_DISMOUNT_VOLUME = 0x00090020
 PARTITION_STYLE_GPT = 1
-_CHUNK_SIZE = 4 * 1024 * 1024
+DRIVE_FIXED = 3
+BUS_TYPE_USB = 7
+_CHUNK_SIZE = 8 * 1024 * 1024
 _KERNEL32_CACHE = None
 
 
@@ -101,6 +108,28 @@ def _get_kernel32():
     ]
     k32.FlushFileBuffers.restype = wintypes.BOOL
     k32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    k32.GetLogicalDriveStringsW.restype = wintypes.DWORD
+    k32.GetLogicalDriveStringsW.argtypes = [wintypes.DWORD, wintypes.LPWSTR]
+    k32.GetDriveTypeW.restype = wintypes.UINT
+    k32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    k32.GetVolumeInformationW.restype = wintypes.BOOL
+    k32.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
+    k32.GetDiskFreeSpaceExW.restype = wintypes.BOOL
+    k32.GetDiskFreeSpaceExW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.POINTER(ctypes.c_ulonglong),
+    ]
     _KERNEL32_CACHE = k32
     return k32
 
@@ -303,12 +332,30 @@ def relaunch_as_admin(extra_args: Optional[List[str]] = None) -> bool:
     return rc > 32
 
 
+def _hidden_subprocess_kwargs() -> Dict[str, object]:
+    """Return subprocess kwargs that suppress console popup windows on Windows."""
+    if os.name != "nt":
+        return {}
+    kwargs: Dict[str, object] = {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+    }
+    si_cls = getattr(subprocess, "STARTUPINFO", None)
+    if si_cls is not None:
+        si = si_cls()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
 def _run_powershell(script: str, timeout: int = 60) -> str:
     proc = subprocess.run(
         [
             "powershell.exe",
             "-NoProfile",
             "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
@@ -317,6 +364,7 @@ def _run_powershell(script: str, timeout: int = 60) -> str:
         capture_output=True,
         text=True,
         timeout=timeout,
+        **_hidden_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise DiskOperationError(f"PowerShell failed ({proc.returncode}): {proc.stderr.strip()}")
@@ -381,10 +429,193 @@ def _is_vtoyefi_part(part: PartitionInfo) -> bool:
     )
 
 
+def parse_storage_device_descriptor(raw: bytes) -> Tuple[int, bool, str, str]:
+    """Parse Win32 STORAGE_DEVICE_DESCRIPTOR bytes into (bus_type, removable, model, serial)."""
+    if len(raw) < 29:
+        return 0, False, "", ""
+    _ver, _sz, _dt_b, _dt_mod, rem_b, _cmdq, v_off, p_off, _rev_off, s_off, bus_t = struct.unpack_from(
+        "<IIBBBBIIIIB", raw, 0
+    )
+
+    def _cstr(off: int) -> str:
+        if not off or off >= len(raw):
+            return ""
+        return raw[off:].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+
+    vend = _cstr(v_off)
+    prod = _cstr(p_off)
+    ser = _cstr(s_off)
+    model = (f"{vend} {prod}").strip()
+    return int(bus_t), bool(rem_b), model, ser
+
+
 class WindowsDiskBackend(DiskBackend):
-    """Real Windows disk backend using CIM queries, Ventoy2Disk CLI, and Win32 IOCTLs."""
+    """Real Windows disk backend using native Win32 IOCTLs with PowerShell fallback."""
 
     _ventoy_cli_lock = threading.Lock()
+
+    def __init__(self) -> None:
+        self._shrink_min_cache: Dict[Tuple[str, int, int, int], int] = {}
+
+    def _clear_shrink_cache(self, disk_id: str) -> None:
+        for key in [k for k in self._shrink_min_cache.keys() if k[0] == disk_id]:
+            self._shrink_min_cache.pop(key, None)
+
+    def _win32_scan_volumes(
+        self,
+    ) -> Tuple[Dict[Tuple[int, int], Tuple[str, str, str]], List[LocalVolumeInfo], set]:
+        k32 = _get_kernel32()
+        invalid_handle = wintypes.HANDLE(-1).value
+        buf = ctypes.create_unicode_buffer(1024)
+        n = k32.GetLogicalDriveStringsW(1024, buf)
+        drives = [d for d in "".join(buf[:n]).split("\x00") if d]
+        os_drives = {
+            os.environ.get("SystemDrive", "C:").strip().upper().rstrip("\\"),
+            os.environ.get("SystemRoot", "C:\\Windows").strip().upper()[:2],
+        }
+        vol_by_disk_offset: Dict[Tuple[int, int], Tuple[str, str, str]] = {}
+        backup_volumes: List[LocalVolumeInfo] = []
+        system_disk_nums = set()
+
+        for d in drives:
+            dt = int(k32.GetDriveTypeW(d))
+            dl = d.rstrip(":\\").upper()
+            if len(dl) != 1 or not dl.isalpha():
+                continue
+            dev_id = f"{dl}:"
+            disk_num: Optional[int] = None
+            ext_off = 0
+            ext_len = 0
+            vh = k32.CreateFileW(rf"\\.\{dl}:", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, 0, None)
+            if vh is not None and vh != invalid_handle and vh != -1:
+                try:
+                    out = ctypes.create_string_buffer(256)
+                    ret = wintypes.DWORD(0)
+                    if k32.DeviceIoControl(
+                        vh, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, 0, out, 256, ctypes.byref(ret), None
+                    ) and ret.value >= 28:
+                        cnt = struct.unpack_from("<I", out.raw, 0)[0]
+                        if cnt >= 1:
+                            disk_num, ext_off, ext_len = struct.unpack_from("<I4xqq", out.raw, 8)
+                finally:
+                    k32.CloseHandle(vh)
+
+            vname = ctypes.create_unicode_buffer(256)
+            fsname = ctypes.create_unicode_buffer(256)
+            k32.GetVolumeInformationW(d, vname, 256, None, None, None, fsname, 256)
+            fs_str = fsname.value
+            lbl_str = vname.value
+
+            if disk_num is not None and ext_len > 0:
+                vol_by_disk_offset[(int(disk_num), int(ext_off))] = (dl, fs_str, lbl_str)
+                if dev_id in os_drives:
+                    system_disk_nums.add(int(disk_num))
+
+            if dt == DRIVE_FIXED and disk_num is not None and ext_len > 0:
+                tot_b = ctypes.c_ulonglong(0)
+                free_b = ctypes.c_ulonglong(0)
+                if k32.GetDiskFreeSpaceExW(d, None, ctypes.byref(tot_b), ctypes.byref(free_b)) and tot_b.value > 0:
+                    backup_volumes.append(
+                        LocalVolumeInfo(
+                            mountpoint=Path(dev_id + "\\"),
+                            disk_id=f"win-disk-{int(disk_num)}",
+                            label=lbl_str,
+                            total_bytes=int(tot_b.value),
+                            free_bytes=int(free_b.value),
+                            is_system_drive=(dev_id in os_drives),
+                            is_fixed=True,
+                            is_readonly=False,
+                        )
+                    )
+        return vol_by_disk_offset, backup_volumes, system_disk_nums
+
+    def _list_usb_disks_win32(self) -> Optional[List[DiskInfo]]:
+        if not self.is_elevated():
+            return None
+        k32 = _get_kernel32()
+        invalid_handle = wintypes.HANDLE(-1).value
+        try:
+            vol_by_disk_offset, _bvols, system_disk_nums = self._win32_scan_volumes()
+            query = struct.pack("<II4s", 0, 0, b"\x00" * 4)
+            out_list: List[DiskInfo] = []
+            for dn in range(32):
+                h_meta = k32.CreateFileW(
+                    rf"\\.\PhysicalDrive{dn}", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, 0, None
+                )
+                if h_meta is None or h_meta == invalid_handle or h_meta == -1:
+                    continue
+                try:
+                    desc_buf = ctypes.create_string_buffer(1024)
+                    ret = wintypes.DWORD(0)
+                    if not k32.DeviceIoControl(
+                        h_meta, IOCTL_STORAGE_QUERY_PROPERTY, query, len(query), desc_buf, 1024, ctypes.byref(ret), None
+                    ):
+                        continue
+                    bus_type, _rem, model, serial = parse_storage_device_descriptor(desc_buf.raw[: ret.value])
+                finally:
+                    k32.CloseHandle(h_meta)
+
+                if bus_type != BUS_TYPE_USB or dn in system_disk_nums:
+                    continue
+
+                h_ro = self._open_disk_handle(dn, write=False)
+                try:
+                    len_buf = ctypes.create_string_buffer(8)
+                    ret_len = wintypes.DWORD(0)
+                    if not k32.DeviceIoControl(
+                        h_ro, IOCTL_DISK_GET_LENGTH_INFO, None, 0, len_buf, 8, ctypes.byref(ret_len), None
+                    ):
+                        return None
+                    disk_size = int(struct.unpack_from("<q", len_buf.raw, 0)[0])
+                    _lbuf, hdr, entries = self._get_drive_layout_buffer(h_ro)
+                finally:
+                    k32.CloseHandle(h_ro)
+
+                parts: List[PartitionInfo] = []
+                for ent in sorted(entries, key=lambda e: int(e.PartitionNumber)):
+                    pnum = int(ent.PartitionNumber)
+                    start_off = int(ent.StartingOffset)
+                    part_len = int(ent.PartitionLength)
+                    vol_info = vol_by_disk_offset.get((dn, start_off))
+                    mp = f"{vol_info[0]}:\\" if vol_info else None
+                    fs_type = vol_info[1] if vol_info else ""
+                    lbl = vol_info[2] if vol_info else ""
+                    if hdr.PartitionStyle == PARTITION_STYLE_GPT and ent.PartitionStyle == PARTITION_STYLE_GPT:
+                        t_guid = mixed_endian_bytes_to_guid_str(bytes(ent.Info.Gpt.PartitionType.raw))
+                        g_name = str(ent.Info.Gpt.Name).split("\x00", 1)[0].strip()
+                    else:
+                        t_guid = ""
+                        g_name = lbl
+                    parts.append(
+                        PartitionInfo(
+                            index=pnum,
+                            start_lba=start_off // SECTOR_SIZE,
+                            sector_count=part_len // SECTOR_SIZE,
+                            size_bytes=part_len,
+                            type_guid=t_guid,
+                            name=g_name or lbl,
+                            fs_type=fs_type,
+                            label=lbl,
+                            mountpoint=mp,
+                        )
+                    )
+                out_list.append(
+                    DiskInfo(
+                        disk_id=f"win-disk-{dn}",
+                        device_path=rf"\\.\PhysicalDrive{dn}",
+                        model=model or f"USB Disk {dn}",
+                        serial=serial,
+                        size_bytes=disk_size,
+                        bus_type="USB",
+                        is_removable_usb=True,
+                        is_system=False,
+                        is_boot=False,
+                        partitions=parts,
+                    )
+                )
+            return out_list
+        except Exception:
+            return None
 
     def is_elevated(self) -> bool:
         try:
@@ -393,16 +624,22 @@ class WindowsDiskBackend(DiskBackend):
             return False
 
     def list_usb_disks(self) -> List[DiskInfo]:
-        disks_json = _run_powershell(
-            "Get-Disk | Select-Object Number,FriendlyName,SerialNumber,Size,BusType,IsSystem,IsBoot | ConvertTo-Json -Compress"
+        fast = self._list_usb_disks_win32()
+        if fast is not None:
+            return fast
+        raw = _run_powershell(
+            "@{ "
+            "Disks = @(Get-Disk | Select-Object Number,FriendlyName,SerialNumber,Size,BusType,IsSystem,IsBoot); "
+            "Partitions = @(Get-Partition | Select-Object DiskNumber,PartitionNumber,Offset,Size,DriveLetter,GptType); "
+            "Volumes = @(Get-Volume | Select-Object DriveLetter,FileSystemLabel,FileSystem) "
+            "} | ConvertTo-Json -Depth 4 -Compress"
         )
-        parts_json = _run_powershell(
-            "Get-Partition | Select-Object DiskNumber,PartitionNumber,Offset,Size,DriveLetter,GptType | ConvertTo-Json -Compress"
+        payload = json.loads(raw or "{}")
+        disks = parse_windows_disks_json(
+            json.dumps(payload.get("Disks") or []),
+            json.dumps(payload.get("Partitions") or []),
+            json.dumps(payload.get("Volumes") or []),
         )
-        vols_json = _run_powershell(
-            "Get-Volume | Select-Object DriveLetter,FileSystemLabel,FileSystem | ConvertTo-Json -Compress"
-        )
-        disks = parse_windows_disks_json(disks_json, parts_json, vols_json)
         if self.is_elevated():
             k32 = _get_kernel32()
             for disk in disks:
@@ -433,6 +670,12 @@ class WindowsDiskBackend(DiskBackend):
         raise DiskOperationError(f"未找到安全的 USB 目标盘: {disk_id}")
 
     def list_local_backup_volumes(self) -> List[LocalVolumeInfo]:
+        try:
+            _vmap, bvols, _sys = self._win32_scan_volumes()
+            if bvols:
+                return bvols
+        except Exception:
+            pass
         script = (
             "$rows = Get-CimInstance Win32_LogicalDisk | ForEach-Object {"
             "  $dl = $_.DeviceID.TrimEnd(':');"
@@ -543,7 +786,11 @@ class WindowsDiskBackend(DiskBackend):
             cmd = build_ventoy_win_cli_args(cli_exe, disk_num, reserve_mb, fs="NTFS")
             if progress_cb:
                 progress_cb(0.1, "正在调用 Ventoy2Disk 初始化 GPT (NTFS)")
-            proc = subprocess.Popen(cmd, cwd=str(bundle.root_dir))
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(bundle.root_dir),
+                **_hidden_subprocess_kwargs(),
+            )
             timeout_s = 180
             start = time.time()
             while time.time() - start < timeout_s:
@@ -569,6 +816,7 @@ class WindowsDiskBackend(DiskBackend):
                 timeout=120,
             )
             time.sleep(0.5)
+        self._clear_shrink_cache(disk_id)
         if progress_cb:
             progress_cb(1.0, "Ventoy GPT (NTFS) 安装完成")
 
@@ -593,6 +841,14 @@ class WindowsDiskBackend(DiskBackend):
             self.unmount_partition(disk_id, 2, mp)
 
     def get_vtoyefi_arm64_disabled(self, disk_id: str) -> bool:
+        try:
+            with self.open_partition_raw_reader(disk_id, 2) as raw_fp:
+                reader = StreamFatReader(raw_fp)
+                names = {name.upper() for name, is_dir, _c, _s in reader.list_dir("EFI/BOOT") if not is_dir}
+                if names:
+                    return ("BOOTAA64.EFI.DISABLED" in names) and ("BOOTAA64.EFI" not in names)
+        except Exception:
+            pass
         mp = self.mount_partition(disk_id, 2)
         try:
             efi_dir = mp / "EFI" / "BOOT"
@@ -756,13 +1012,24 @@ class WindowsDiskBackend(DiskBackend):
                 k32.CloseHandle(handle)
         time.sleep(0.5)
 
-    def get_partition_shrink_min_bytes(self, disk_id: str, part_index: int) -> int:
+    def get_partition_shrink_min_bytes(
+        self, disk_id: str, part_index: int, use_cache: bool = True
+    ) -> int:
         disk = self.get_disk_info(disk_id)
         part = next((p for p in disk.partitions if p.index == part_index), None)
         if part is None:
             raise DiskOperationError(f"未找到分区 {part_index}")
         if part.fs_type.upper() != "NTFS":
             raise DiskOperationError(f"仅支持无损压缩 NTFS 分区（当前为 {part.fs_type or '未知'}）")
+        cache_key = None
+        if part.mountpoint:
+            try:
+                free_b = shutil.disk_usage(part.mountpoint).free
+                cache_key = (disk_id, part.start_lba, part.size_bytes, free_b)
+            except OSError:
+                cache_key = None
+        if use_cache and cache_key is not None and cache_key in self._shrink_min_cache:
+            return self._shrink_min_cache[cache_key]
         disk_num = _disk_num_from_id(disk_id)
         out = _run_powershell(
             f"Get-PartitionSupportedSize -DiskNumber {disk_num} -PartitionNumber {part_index} "
@@ -772,7 +1039,10 @@ class WindowsDiskBackend(DiskBackend):
         size_min, _size_max = parse_windows_supported_size_json(out)
         if size_min <= 0:
             raise DiskOperationError("无法获取 NTFS 分区最小可压缩边界")
-        return min(part.size_bytes, _align_up_1mib_bytes(size_min + 64 * 1024 * 1024))
+        res = min(part.size_bytes, _align_up_1mib_bytes(size_min + 64 * 1024 * 1024))
+        if cache_key is not None:
+            self._shrink_min_cache[cache_key] = res
+        return res
 
     def shrink_ntfs_and_relocate_vtoyefi(
         self, disk_id: str, shrink_bytes: int
@@ -792,7 +1062,7 @@ class WindowsDiskBackend(DiskBackend):
         if not _is_vtoyefi_part(p2) or p2.start_lba != p1.start_lba + p1.sector_count:
             raise DiskOperationError("VTOYEFI 与 Ventoy 主区不相邻，无法安全无损压缩")
 
-        min_bytes = self.get_partition_shrink_min_bytes(disk_id, 1)
+        min_bytes = self.get_partition_shrink_min_bytes(disk_id, 1, use_cache=False)
         new_p1_bytes = p1.size_bytes - shrink_bytes
         if new_p1_bytes < max(min_bytes, 256 * mib):
             raise DiskOperationError(
@@ -847,6 +1117,7 @@ class WindowsDiskBackend(DiskBackend):
             finally:
                 k32.CloseHandle(handle)
         time.sleep(0.8)
+        self._clear_shrink_cache(disk_id)
         updated = self.get_disk_info(disk_id)
         up = {p.index: p for p in updated.partitions}
         return up[1], up[2]
@@ -914,6 +1185,7 @@ class WindowsDiskBackend(DiskBackend):
             timeout=300,
         )
         time.sleep(0.5)
+        self._clear_shrink_cache(disk_id)
         updated = self.get_disk_info(disk_id)
         up = {p.index: p for p in updated.partitions}
         return up[1], up[2]
@@ -983,6 +1255,15 @@ class WindowsDiskBackend(DiskBackend):
             return vol_uuid
 
     def mount_partition(self, disk_id: str, part_index: int) -> Path:
+        try:
+            disk = self.get_disk_info(disk_id)
+            part = next((p for p in disk.partitions if p.index == part_index), None)
+            if part is not None and part.mountpoint:
+                mp = Path(part.mountpoint)
+                if mp.exists():
+                    return mp
+        except Exception:
+            pass
         disk_num = _disk_num_from_id(disk_id)
         dl = _run_powershell(
             f"$p = Get-Partition -DiskNumber {disk_num} -PartitionNumber {part_index}; "
@@ -1029,17 +1310,23 @@ class WindowsDiskBackend(DiskBackend):
         src = Path(src_path)
         total = src.stat().st_size
         done = 0
+        buf = bytearray(_CHUNK_SIZE)
+        mv = memoryview(buf)
+        last_emit = 0.0
         with self.open_partition_raw_writer(disk_id, part_index) as writer, src.open("rb") as f_in:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("写入已取消")
-                buf = f_in.read(_CHUNK_SIZE)
-                if not buf:
+                n = f_in.readinto(mv)
+                if not n:
                     break
-                writer.write(buf)
-                done += len(buf)
+                writer.write(mv[:n])
+                done += n
                 if progress_cb:
-                    progress_cb(done, total)
+                    now = time.monotonic()
+                    if (now - last_emit) >= 0.05 or done >= total:
+                        progress_cb(done, total)
+                        last_emit = now
         return done
 
     @contextmanager
@@ -1107,36 +1394,53 @@ class _WinPartitionStream:
         want = rem if n < 0 else min(n, rem)
         if want == 0:
             return b""
-        aligned = ((want + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
+        abs_start = self._base + self._pos
+        aligned_start = (abs_start // SECTOR_SIZE) * SECTOR_SIZE
+        lead = abs_start - aligned_start
+        aligned_len = ((lead + want + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
         k32.SetFilePointerEx(
-            self._h, ctypes.c_longlong(self._base + self._pos), None, 0
+            self._h, ctypes.c_longlong(aligned_start), None, 0
         )
-        buf = ctypes.create_string_buffer(aligned)
+        buf = ctypes.create_string_buffer(aligned_len)
         read_n = wintypes.DWORD(0)
-        ok = k32.ReadFile(self._h, buf, aligned, ctypes.byref(read_n), None)
+        ok = k32.ReadFile(self._h, buf, aligned_len, ctypes.byref(read_n), None)
         if not ok:
             raise OSError(f"ReadFile failed ({ctypes.get_last_error()})")
-        out = buf.raw[:want]
+        out = buf.raw[lead : lead + want]
         self._pos += len(out)
         return out
 
-    def write(self, data: bytes) -> int:
+    def write(self, data) -> int:
         k32 = _get_kernel32()
         if not self._writable:
             raise OSError("Stream not writable")
-        if self._pos + len(data) > self._size:
+        data_len = len(data)
+        if self._pos + data_len > self._size:
             raise OSError("Write exceeds partition boundary")
-        pad = (-len(data)) % SECTOR_SIZE
-        payload = data + (b"\x00" * pad if pad else b"")
+        pad = (-data_len) % SECTOR_SIZE
+        if pad:
+            raw = bytes(data) + (b"\x00" * pad)
+            buf_arg = raw
+            write_len = len(raw)
+        elif isinstance(data, memoryview) and not data.readonly and data.c_contiguous:
+            buf_arg = (ctypes.c_char * data_len).from_buffer(data)
+            write_len = data_len
+        elif isinstance(data, bytearray):
+            buf_arg = (ctypes.c_char * data_len).from_buffer(data)
+            write_len = data_len
+        else:
+            raw = data if isinstance(data, bytes) else bytes(data)
+            buf_arg = raw
+            write_len = len(raw)
         k32.SetFilePointerEx(
             self._h, ctypes.c_longlong(self._base + self._pos), None, 0
         )
         written = wintypes.DWORD(0)
-        ok = k32.WriteFile(self._h, payload, len(payload), ctypes.byref(written), None)
+        ok = k32.WriteFile(self._h, buf_arg, write_len, ctypes.byref(written), None)
         if not ok:
             raise OSError(f"WriteFile failed ({ctypes.get_last_error()})")
-        self._pos += len(data)
-        return len(data)
+        self._pos += data_len
+        return data_len
 
     def flush(self) -> None:
         if self._writable:

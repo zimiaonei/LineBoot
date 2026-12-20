@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from lineboot.core.boot_guide import build_boot_guide_from_managed_disk
 from lineboot.core.disk_manager import plan_incremental_addition
 from lineboot.core.iso_inspector import UnsupportedImageError, inspect_image
 from lineboot.core.models import (
@@ -23,8 +24,10 @@ from lineboot.ui.qt_compat import (
     MSG_YES,
     POLICY_EXPANDING,
     POLICY_FIXED,
+    POLICY_MINIMUM,
     QtWidgets,
     Signal,
+    exec_dialog,
 )
 from lineboot.ui.theme import (
     ACCENT_ERROR,
@@ -35,6 +38,7 @@ from lineboot.ui.theme import (
     TEXT_SECONDARY,
     format_bytes_gb,
 )
+from lineboot.ui.widgets.boot_guide_dialog import BootGuideCard, BootGuideDialog
 from lineboot.ui.widgets.image_list import ImageListWidget
 from lineboot.ui.widgets.partition_ruler import PartitionRulerWidget
 
@@ -48,6 +52,7 @@ class ManagePanel(QtWidgets.QWidget):
     deleteTailRequested = Signal(str, str, bool)  # (disk_id, item_id, reclaim_if_adjacent)
     deleteVentoyFileRequested = Signal(str, str)  # (disk_id, rel_path)
     reclaimGapRequested = Signal(str)  # disk_id
+    addImagesRequested = Signal(list)  # List[Path]
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
@@ -56,6 +61,7 @@ class ManagePanel(QtWidgets.QWidget):
         self._queue: List[IsoInfo] = []
         self._mode_overrides: Dict[str, TailWriteMode] = {}
         self._busy = False
+        self.use_external_image_loader = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -127,6 +133,11 @@ class ManagePanel(QtWidgets.QWidget):
         self.reclaim_btn.clicked.connect(self._on_reclaim_clicked)
         self.reclaim_btn.hide()
         h2.addWidget(self.reclaim_btn)
+        self.boot_guide_btn = QtWidgets.QPushButton("弹出引导指引")
+        self.boot_guide_btn.setCursor(CURSOR_POINTING_HAND)
+        self.boot_guide_btn.clicked.connect(self._open_boot_guide_dialog)
+        self.boot_guide_btn.hide()
+        h2.addWidget(self.boot_guide_btn)
         layout.addLayout(h2)
 
         self.ruler = PartitionRulerWidget()
@@ -138,9 +149,31 @@ class ManagePanel(QtWidgets.QWidget):
         self.cap_summary_lbl.hide()
         layout.addWidget(self.cap_summary_lbl)
 
-        # ── Section 03: Existing images (single-item delete) ──
+        # ── Section 03: Live BIOS partition-number boot guide ──
+        self.boot_guide_section = QtWidgets.QWidget()
+        bgl = QtWidgets.QVBoxLayout(self.boot_guide_section)
+        bgl.setContentsMargins(0, 0, 0, 0)
+        bgl.setSpacing(8)
+        hg = QtWidgets.QHBoxLayout()
+        idxg = QtWidgets.QLabel("03")
+        idxg.setObjectName("SectionIndex")
+        tg = QtWidgets.QLabel("BIOS 启动项分区号对照")
+        tg.setObjectName("SectionTitle")
+        sg = QtWidgets.QLabel("·  开机按 F8 / F11 / F12 时按分区号选择（含 Secure Boot / MOK 提示）")
+        sg.setObjectName("SectionSub")
+        hg.addWidget(idxg)
+        hg.addWidget(tg)
+        hg.addWidget(sg)
+        hg.addStretch(1)
+        bgl.addLayout(hg)
+        self.boot_guide_card = BootGuideCard(show_copy_btn=True)
+        bgl.addWidget(self.boot_guide_card)
+        self.boot_guide_section.hide()
+        layout.addWidget(self.boot_guide_section)
+
+        # ── Section 04: Existing images (single-item delete) ──
         h3 = QtWidgets.QHBoxLayout()
-        idx3 = QtWidgets.QLabel("03")
+        idx3 = QtWidgets.QLabel("04")
         idx3.setObjectName("SectionIndex")
         t3 = QtWidgets.QLabel("已有镜像清单")
         t3.setObjectName("SectionTitle")
@@ -154,15 +187,16 @@ class ManagePanel(QtWidgets.QWidget):
 
         self.existing_card = QtWidgets.QFrame()
         self.existing_card.setObjectName("Card")
+        self.existing_card.setSizePolicy(POLICY_EXPANDING, POLICY_MINIMUM)
         self.existing_layout = QtWidgets.QVBoxLayout(self.existing_card)
         self.existing_layout.setContentsMargins(0, 0, 0, 0)
         self.existing_layout.setSpacing(0)
         layout.addWidget(self.existing_card)
         self._rebuild_existing_list()
 
-        # ── Section 04: Incremental add queue ──
+        # ── Section 05: Incremental add queue ──
         h4 = QtWidgets.QHBoxLayout()
-        idx4 = QtWidgets.QLabel("04")
+        idx4 = QtWidgets.QLabel("05")
         idx4.setObjectName("SectionIndex")
         t4 = QtWidgets.QLabel("增量追加新镜像")
         t4.setObjectName("SectionTitle")
@@ -180,7 +214,7 @@ class ManagePanel(QtWidgets.QWidget):
         layout.addLayout(h4)
 
         self.image_list = ImageListWidget()
-        self.image_list.filesDropped.connect(self.add_image_paths)
+        self.image_list.filesDropped.connect(self._on_files_dropped)
         self.image_list.zoneToggled.connect(self._on_zone_toggled)
         self.image_list.imageRemoved.connect(self._on_image_removed)
         layout.addWidget(self.image_list)
@@ -220,6 +254,20 @@ class ManagePanel(QtWidgets.QWidget):
         self.fs_pill.style().unpolish(self.fs_pill)
         self.fs_pill.style().polish(self.fs_pill)
 
+    def set_loading(self, message: str = "正在读取分区结构与 NTFS 可压缩空间…") -> None:
+        self._info = None
+        self.ruler.set_managed_disk(None)
+        self._set_pill("读取中…", False)
+        self.cap_summary_lbl.setText(message)
+        self.cap_summary_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        self.cap_summary_lbl.show()
+        self.reclaim_btn.hide()
+        self.boot_guide_btn.hide()
+        self.boot_guide_section.hide()
+        self.boot_guide_card.set_guide(None)
+        self._rebuild_existing_list()
+        self.queueChanged.emit()
+
     def set_managed_info(self, info: Optional[ManagedDiskInfo], error: Optional[str] = None) -> None:
         self._info = info
         self.ruler.set_managed_disk(info)
@@ -229,10 +277,16 @@ class ManagePanel(QtWidgets.QWidget):
             self.cap_summary_lbl.setStyleSheet(f"color: {ACCENT_ERROR}; font-size: 12px;")
             self.cap_summary_lbl.show()
             self.reclaim_btn.hide()
+            self.boot_guide_btn.hide()
+            self.boot_guide_section.hide()
+            self.boot_guide_card.set_guide(None)
         elif info is None:
             self._set_pill("未选择", False)
             self.cap_summary_lbl.hide()
             self.reclaim_btn.hide()
+            self.boot_guide_btn.hide()
+            self.boot_guide_section.hide()
+            self.boot_guide_card.set_guide(None)
         else:
             if info.can_shrink_main:
                 self._set_pill(f"{info.ventoy_fs} · 可无损缩容", True)
@@ -262,6 +316,11 @@ class ManagePanel(QtWidgets.QWidget):
                 self.reclaim_btn.show()
             else:
                 self.reclaim_btn.hide()
+            guide = build_boot_guide_from_managed_disk(info)
+            self.boot_guide_card.set_guide(guide)
+            self.boot_guide_section.show()
+            self.boot_guide_btn.setEnabled(not self._busy)
+            self.boot_guide_btn.show()
 
         self._rebuild_existing_list()
         self._update_plan_hint()
@@ -272,6 +331,8 @@ class ManagePanel(QtWidgets.QWidget):
             item = self.existing_layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
     def _rebuild_existing_list(self) -> None:
@@ -284,6 +345,9 @@ class ManagePanel(QtWidgets.QWidget):
             empty.setMinimumHeight(60)
             empty.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
             self.existing_layout.addWidget(empty)
+            self.existing_layout.activate()
+            self.existing_card.updateGeometry()
+            self.updateGeometry()
             return
 
         for it in self._info.tail_items:
@@ -300,9 +364,10 @@ class ManagePanel(QtWidgets.QWidget):
             badge.setAlignment(ALIGN_CENTER)
             rl.addWidget(badge)
 
-            name_lbl = QtWidgets.QLabel(it.display_name)
+            part_tag = "+".join(str(x) for x in it.part_indices)
+            name_lbl = QtWidgets.QLabel(f"Part {part_tag} · {it.display_name}")
             name_lbl.setStyleSheet(f"font-weight: 500; color: {TEXT_PRIMARY};")
-            name_lbl.setToolTip(f"分区号: {it.part_indices}")
+            name_lbl.setToolTip(f"BIOS 分区号: {it.part_indices}")
             name_lbl.setSizePolicy(POLICY_EXPANDING, POLICY_FIXED)
             rl.addWidget(name_lbl, 1)
 
@@ -379,6 +444,10 @@ class ManagePanel(QtWidgets.QWidget):
             rl.addWidget(del_btn)
             self.existing_layout.addWidget(row)
 
+        self.existing_layout.activate()
+        self.existing_card.updateGeometry()
+        self.updateGeometry()
+
     def _confirm_delete_tail(self, item) -> None:
         if self._info is None:
             return
@@ -405,6 +474,26 @@ class ManagePanel(QtWidgets.QWidget):
             return
         self.reclaimGapRequested.emit(self._info.disk.disk_id)
 
+    def _open_boot_guide_dialog(self) -> None:
+        guide = self.boot_guide_card.current_guide()
+        if guide is None:
+            return
+        dlg = BootGuideDialog(
+            guide,
+            title="上机引导指引 · BIOS 分区号对照",
+            subtitle=f"{guide.disk_title} · 开机按 F8 / F11 / F12 时按分区号选择",
+            icon_name="shield",
+            parent=self,
+        )
+        dlg.setStyleSheet(self.window().styleSheet() if self.window() is not None else self.styleSheet())
+        exec_dialog(dlg)
+
+    def _on_files_dropped(self, paths: List[Path]) -> None:
+        if self.use_external_image_loader:
+            self.addImagesRequested.emit(paths)
+        else:
+            self.add_image_paths(paths)
+
     def _pick_images_dialog(self) -> None:
         files, _flt = QtWidgets.QFileDialog.getOpenFileNames(
             self,
@@ -413,25 +502,48 @@ class ManagePanel(QtWidgets.QWidget):
             "System Images (*.iso *.img);;All Files (*)",
         )
         if files:
-            self.add_image_paths([Path(f) for f in files])
+            paths = [Path(f) for f in files]
+            if self.use_external_image_loader:
+                self.addImagesRequested.emit(paths)
+            else:
+                self.add_image_paths(paths)
+
+    def append_inspected_images(
+        self,
+        infos: List[IsoInfo],
+        errors: Optional[List[Tuple[str, str]]] = None,
+    ) -> None:
+        existing = {str(i.path.resolve()).lower() for i in self._queue}
+        for info in infos:
+            key = str(info.path.resolve()).lower()
+            if key in existing:
+                continue
+            self._queue.append(info)
+            existing.add(key)
+        self.image_list.set_images(self._queue, self._mode_overrides)
+        self._update_plan_hint()
+        self.queueChanged.emit()
+        if errors:
+            for fname, msg in errors:
+                QtWidgets.QMessageBox.warning(self, "读取镜像失败", f"{fname}\n\n{msg}")
 
     def add_image_paths(self, paths: List[Path]) -> None:
         existing = {str(i.path.resolve()).lower() for i in self._queue}
+        infos: List[IsoInfo] = []
+        errors: List[Tuple[str, str]] = []
         for p in paths:
             try:
                 key = str(Path(p).resolve()).lower()
                 if key in existing:
                     continue
                 info = inspect_image(Path(p))
-                self._queue.append(info)
+                infos.append(info)
                 existing.add(key)
             except UnsupportedImageError as exc:
-                QtWidgets.QMessageBox.warning(self, "不支持的镜像", f"{p.name}\n\n{exc}")
+                errors.append((p.name, str(exc)))
             except Exception as exc:
-                QtWidgets.QMessageBox.warning(self, "读取镜像失败", f"{p.name}\n\n{exc}")
-        self.image_list.set_images(self._queue, self._mode_overrides)
-        self._update_plan_hint()
-        self.queueChanged.emit()
+                errors.append((p.name, str(exc)))
+        self.append_inspected_images(infos, errors=errors)
 
     def _on_zone_toggled(self, iso: IsoInfo) -> None:
         if not iso.allow_zone_switch:
@@ -498,6 +610,7 @@ class ManagePanel(QtWidgets.QWidget):
         self.refresh_btn.setEnabled(not busy)
         self.add_img_btn.setEnabled(not busy)
         self.reclaim_btn.setEnabled(not busy)
+        self.boot_guide_btn.setEnabled(not busy)
         if not busy:
             self.progress_bar.hide()
             self.progress_lbl.hide()

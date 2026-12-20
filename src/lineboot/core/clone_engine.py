@@ -48,19 +48,28 @@ def inspect_master_disk(backend: DiskBackend, master_disk_id: str) -> MasterDisk
     ventoy_used = 0
     v_mnt = backend.mount_partition(master_disk_id, 1)
     try:
-        for cur_root, _dirs, filenames in os.walk(str(v_mnt)):
-            for fname in filenames:
-                fp = Path(cur_root) / fname
-                try:
-                    if fp.is_file():
-                        rel = str(fp.relative_to(v_mnt)).replace("\\", "/")
-                        # Skip old target boot-error logs so cloned drives start clean while keeping marker/README
-                        if rel.startswith("LINEBOOT_LOGS/boot_error_") and rel.endswith(".log"):
+        stack: List[Tuple[str, str]] = [(str(v_mnt), "")]
+        while stack:
+            cur_dir, rel_prefix = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                sub_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                                stack.append((entry.path, sub_rel))
+                            elif entry.is_file(follow_symlinks=False):
+                                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                                # Skip old target boot-error logs so cloned drives start clean while keeping marker/README
+                                if rel.startswith("LINEBOOT_LOGS/boot_error_") and rel.endswith(".log"):
+                                    continue
+                                ventoy_files.append(rel)
+                                ventoy_used += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
                             continue
-                        ventoy_files.append(rel)
-                        ventoy_used += fp.stat().st_size
-                except OSError:
-                    continue
+            except OSError:
+                continue
     finally:
         backend.unmount_partition(master_disk_id, 1, v_mnt)
 

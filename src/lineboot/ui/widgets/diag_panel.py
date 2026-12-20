@@ -28,12 +28,15 @@ class DiagPanel(QtWidgets.QWidget):
 
     refreshRequested = Signal()
     statusMessage = Signal(str)
+    readRequested = Signal(str)
+    clearRequested = Signal(str)
 
     def __init__(self, backend: DiskBackend, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self.backend = backend
         self._disks: List[DiskInfo] = []
         self._report: Optional[UsbDiagReport] = None
+        self.use_external_runner = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -71,7 +74,7 @@ class DiagPanel(QtWidgets.QWidget):
         pl.addWidget(self.disk_combo, 1)
         self.scan_btn = QtWidgets.QPushButton("读取引导日志")
         self.scan_btn.setCursor(CURSOR_POINTING_HAND)
-        self.scan_btn.clicked.connect(self.read_current_disk)
+        self.scan_btn.clicked.connect(self._on_scan_clicked)
         pl.addWidget(self.scan_btn)
         layout.addWidget(picker_card)
 
@@ -127,7 +130,7 @@ class DiagPanel(QtWidgets.QWidget):
         self.clear_btn = QtWidgets.QPushButton("清空旧日志")
         self.clear_btn.setCursor(CURSOR_POINTING_HAND)
         self.clear_btn.setEnabled(False)
-        self.clear_btn.clicked.connect(self._clear_logs)
+        self.clear_btn.clicked.connect(self._on_clear_clicked)
         h3.addWidget(self.clear_btn)
         layout.addLayout(h3)
 
@@ -165,6 +168,46 @@ class DiagPanel(QtWidgets.QWidget):
     def current_disk_id(self) -> str:
         return str(self.disk_combo.currentData() or "")
 
+    def _on_scan_clicked(self) -> None:
+        did = self.current_disk_id()
+        if not did:
+            self.summary_title.setText("请先在上方下拉框选择一块 U 盘")
+            self.summary_title.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 13px; font-weight: 600;")
+            self.summary_advice.hide()
+            return
+        if self.use_external_runner:
+            self.readRequested.emit(did)
+        else:
+            self.read_current_disk()
+
+    def _on_clear_clicked(self) -> None:
+        did = self.current_disk_id()
+        if not did:
+            return
+        if self.use_external_runner:
+            self.clearRequested.emit(did)
+        else:
+            self._clear_logs()
+
+    def set_loading(self, message: str = "正在后台扫描 Ventoy 主区与末尾隐藏 ESP 分区日志…") -> None:
+        self.scan_btn.setEnabled(False)
+        self.clear_btn.setEnabled(False)
+        self.summary_card.setObjectName("Card")
+        self.summary_card.style().unpolish(self.summary_card)
+        self.summary_card.style().polish(self.summary_card)
+        self.summary_title.setText(message)
+        self.summary_title.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 13px; font-weight: 600;")
+        self.summary_advice.hide()
+
+    def show_error(self, message: str) -> None:
+        self.scan_btn.setEnabled(bool(self._disks))
+        self.summary_card.setObjectName("CardError")
+        self.summary_card.style().unpolish(self.summary_card)
+        self.summary_card.style().polish(self.summary_card)
+        self.summary_title.setText(f"读取失败：{message}")
+        self.summary_title.setStyleSheet(f"color: {ACCENT_ERROR}; font-size: 13px; font-weight: 600;")
+        self.summary_advice.hide()
+
     def read_current_disk(self) -> Optional[UsbDiagReport]:
         did = self.current_disk_id()
         if not did:
@@ -175,12 +218,7 @@ class DiagPanel(QtWidgets.QWidget):
         try:
             report = collect_usb_diagnostics(self.backend, did)
         except Exception as exc:
-            self.summary_card.setObjectName("CardError")
-            self.summary_card.style().unpolish(self.summary_card)
-            self.summary_card.style().polish(self.summary_card)
-            self.summary_title.setText(f"读取失败：{exc}")
-            self.summary_title.setStyleSheet(f"color: {ACCENT_ERROR}; font-size: 13px; font-weight: 600;")
-            self.summary_advice.hide()
+            self.show_error(str(exc))
             return None
         self.render_report(report)
         self.statusMessage.emit(f"已完成日志诊断：{report.disk.model}")
@@ -188,6 +226,7 @@ class DiagPanel(QtWidgets.QWidget):
 
     def render_report(self, report: UsbDiagReport) -> None:
         self._report = report
+        self.scan_btn.setEnabled(bool(self._disks))
         if report.summary_severity == "error":
             card_name, title_color = "CardError", ACCENT_ERROR
         elif report.summary_severity == "warn":

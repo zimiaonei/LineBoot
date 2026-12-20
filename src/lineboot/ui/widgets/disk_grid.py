@@ -184,6 +184,8 @@ class DiskGridWidget(QtWidgets.QWidget):
             item = self._grid.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self._cards.clear()
 
@@ -197,6 +199,8 @@ class DiskGridWidget(QtWidgets.QWidget):
             lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
             el.addWidget(lbl)
             self._grid.addWidget(empty, 0, 0, 1, 2)
+            self._grid.activate()
+            self.updateGeometry()
             self.selectionChanged.emit([])
             return
 
@@ -211,6 +215,8 @@ class DiskGridWidget(QtWidgets.QWidget):
             self._cards[disk.disk_id] = card
             self._grid.addWidget(card, idx // 2, idx % 2)
 
+        self._grid.activate()
+        self.updateGeometry()
         self.selectionChanged.emit(self.selected_disk_ids())
 
     def _on_card_toggled(self, disk_id: str, checked: bool) -> None:

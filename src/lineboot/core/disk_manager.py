@@ -10,6 +10,7 @@ from lineboot.core.fat32_tools import (
     inject_same_arch_chainload_entries,
     remove_same_arch_chainload_entries,
 )
+from lineboot.core.fat_reader import StreamFatReader
 from lineboot.core.flash_engine import copy_file_verified, write_planned_tail_partition
 from lineboot.core.iso_inspector import GPT_TYPE_ESP, GPT_TYPE_LINUX_FS
 from lineboot.core.models import (
@@ -283,14 +284,16 @@ def _probe_esp_metadata(
     token = part.uuid or part.label or None
 
     if part.type_guid.upper() == GPT_TYPE_ESP.upper():
-        mnt: Optional[Path] = None
+        # Fast path: zero-mount streaming FAT reader over raw partition stream
+        raw_ok = False
         try:
-            mnt = backend.mount_partition(disk_id, part.index)
-            efi_boot = mnt / "EFI" / "BOOT"
-            if not efi_boot.exists():
-                efi_boot = mnt / "efi" / "boot"
-            if efi_boot.exists():
-                names = {f.name.upper(): f.name for f in efi_boot.iterdir() if f.is_file()}
+            with backend.open_partition_raw_reader(disk_id, part.index) as raw_fp:
+                reader = StreamFatReader(raw_fp)
+                raw_ok = True
+                if not token:
+                    token = reader.volume_uuid or reader.volume_label or None
+                entries = reader.list_dir("EFI/BOOT")
+                names = {name.upper(): name for name, is_dir, _c, _s in entries if not is_dir}
                 for target, mapped_arch in (
                     ("BOOTLOONGARCH64.EFI", CpuArch.LOONGARCH64),
                     ("BOOTLOONGARCH.EFI", CpuArch.LOONGARCH64),
@@ -301,25 +304,57 @@ def _probe_esp_metadata(
                         arch = mapped_arch
                         efi_rel = f"/EFI/BOOT/{names[target]}"
                         break
-            env_path = mnt / "EFI" / "BOOT" / "lineboot.env"
-            if env_path.exists():
-                env_vars = parse_grubenv_bytes(env_path.read_bytes())
-                raw_arch = env_vars.get("lb_arch", "").lower()
-                if arch == CpuArch.UNKNOWN and raw_arch:
-                    if raw_arch == "loongarch64":
-                        arch = CpuArch.LOONGARCH64
-                    elif raw_arch == "arm64":
-                        arch = CpuArch.ARM64
-                    elif raw_arch == "x86_64":
-                        arch = CpuArch.X86_64
+                if arch == CpuArch.UNKNOWN:
+                    env_raw = reader.read_path("EFI/BOOT/lineboot.env", max_bytes=2048)
+                    if env_raw:
+                        raw_arch = parse_grubenv_bytes(env_raw).get("lb_arch", "").lower()
+                        if raw_arch == "loongarch64":
+                            arch = CpuArch.LOONGARCH64
+                        elif raw_arch == "arm64":
+                            arch = CpuArch.ARM64
+                        elif raw_arch == "x86_64":
+                            arch = CpuArch.X86_64
         except Exception:
-            pass
-        finally:
-            if mnt is not None:
-                try:
-                    backend.unmount_partition(disk_id, part.index, mnt)
-                except Exception:
-                    pass
+            raw_ok = False
+
+        if not raw_ok:
+            mnt: Optional[Path] = None
+            try:
+                mnt = backend.mount_partition(disk_id, part.index)
+                efi_boot = mnt / "EFI" / "BOOT"
+                if not efi_boot.exists():
+                    efi_boot = mnt / "efi" / "boot"
+                if efi_boot.exists():
+                    names = {f.name.upper(): f.name for f in efi_boot.iterdir() if f.is_file()}
+                    for target, mapped_arch in (
+                        ("BOOTLOONGARCH64.EFI", CpuArch.LOONGARCH64),
+                        ("BOOTLOONGARCH.EFI", CpuArch.LOONGARCH64),
+                        ("BOOTAA64.EFI", CpuArch.ARM64),
+                        ("BOOTX64.EFI", CpuArch.X86_64),
+                    ):
+                        if target in names:
+                            arch = mapped_arch
+                            efi_rel = f"/EFI/BOOT/{names[target]}"
+                            break
+                env_path = mnt / "EFI" / "BOOT" / "lineboot.env"
+                if env_path.exists():
+                    env_vars = parse_grubenv_bytes(env_path.read_bytes())
+                    raw_arch = env_vars.get("lb_arch", "").lower()
+                    if arch == CpuArch.UNKNOWN and raw_arch:
+                        if raw_arch == "loongarch64":
+                            arch = CpuArch.LOONGARCH64
+                        elif raw_arch == "arm64":
+                            arch = CpuArch.ARM64
+                        elif raw_arch == "x86_64":
+                            arch = CpuArch.X86_64
+            except Exception:
+                pass
+            finally:
+                if mnt is not None:
+                    try:
+                        backend.unmount_partition(disk_id, part.index, mnt)
+                    except Exception:
+                        pass
 
     if arch == CpuArch.UNKNOWN:
         arch = _guess_arch_from_name(part.name)
@@ -419,24 +454,30 @@ def inspect_managed_disk(backend: DiskBackend, disk_id: str) -> ManagedDiskInfo:
     ventoy_used = 0
     v_mnt = backend.mount_partition(disk_id, 1)
     try:
-        for cur_root, dirnames, filenames in os.walk(str(v_mnt)):
-            cur_path = Path(cur_root)
-            if cur_path.resolve() == v_mnt.resolve():
-                dirnames[:] = [
-                    d for d in dirnames if d.lower() not in _IGNORED_LOWER and d.upper() != "LINEBOOT_LOGS"
-                ]
-            for fname in filenames:
-                if cur_path.resolve() == v_mnt.resolve() and fname.lower() in _IGNORED_LOWER:
-                    continue
-                fp = cur_path / fname
-                try:
-                    if fp.is_file():
-                        sz = fp.stat().st_size
-                        rel = str(fp.relative_to(v_mnt)).replace("\\", "/")
-                        ventoy_files.append(ManagedVentoyFile(rel_path=rel, filename=fname, size_bytes=sz))
-                        ventoy_used += sz
-                except OSError:
-                    continue
+        stack: List[Tuple[str, str, bool]] = [(str(v_mnt), "", True)]
+        while stack:
+            cur_dir, rel_prefix, is_root = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if is_root and name.lower() in _IGNORED_LOWER:
+                            continue
+                        if is_root and name.upper() == "LINEBOOT_LOGS":
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                sub_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                                stack.append((entry.path, sub_rel, False))
+                            elif entry.is_file(follow_symlinks=False):
+                                sz = entry.stat(follow_symlinks=False).st_size
+                                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                                ventoy_files.append(ManagedVentoyFile(rel_path=rel, filename=name, size_bytes=sz))
+                                ventoy_used += sz
+                        except OSError:
+                            continue
+            except OSError:
+                continue
     finally:
         backend.unmount_partition(disk_id, 1, v_mnt)
     ventoy_files.sort(key=lambda f: f.rel_path.lower())

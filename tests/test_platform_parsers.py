@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tarfile
 from ctypes import wintypes
 from pathlib import Path
@@ -23,7 +24,9 @@ from lineboot.core.platform.windows import (
     PARTITION_INFORMATION_EX,
     WindowsDiskBackend,
     _get_kernel32,
+    _hidden_subprocess_kwargs,
     _parse_fat32_volume_uuid,
+    _run_powershell,
     build_ventoy_win_cli_args,
     parse_windows_backup_volumes_json,
     parse_windows_disks_json,
@@ -231,3 +234,36 @@ def test_build_deb_control_includes_ntfs_3g(tmp_path: Path) -> None:
         assert fobj is not None
         ctrl = fobj.read().decode("utf-8")
     assert "ntfs-3g" in ctrl
+
+
+def test_windows_hidden_subprocess_kwargs_and_powershell_flags(monkeypatch) -> None:
+    kwargs = _hidden_subprocess_kwargs()
+    if os.name == "nt":
+        assert kwargs.get("creationflags") == subprocess.CREATE_NO_WINDOW
+        si = kwargs.get("startupinfo")
+        assert si is not None
+        assert si.wShowWindow == 0
+        assert (si.dwFlags & subprocess.STARTF_USESHOWWINDOW) != 0
+
+    captured = {}
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "ok\n"
+        stderr = ""
+
+    def _fake_run(cmd, **run_kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = run_kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    out = _run_powershell("Write-Output ok")
+    assert out == "ok"
+    cmd = captured["cmd"]
+    assert "-WindowStyle" in cmd
+    idx = cmd.index("-WindowStyle")
+    assert cmd[idx + 1] == "Hidden"
+    if os.name == "nt":
+        assert captured["kwargs"].get("creationflags") == subprocess.CREATE_NO_WINDOW
+        assert captured["kwargs"].get("startupinfo") is not None

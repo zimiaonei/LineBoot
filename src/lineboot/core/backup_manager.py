@@ -67,20 +67,24 @@ def probe_partition_header(header_bytes: bytes) -> str:
 def _walk_user_files(mount_root: Path) -> Tuple[int, int]:
     file_count = 0
     total_bytes = 0
-    for cur_root, dirnames, filenames in os.walk(str(mount_root)):
-        if Path(cur_root).resolve() == mount_root.resolve():
-            dirnames[:] = [d for d in dirnames if d.lower() not in _IGNORED_LOWER]
-        for fname in filenames:
-            if Path(cur_root).resolve() == mount_root.resolve() and fname.lower() in _IGNORED_LOWER:
-                continue
-            fpath = Path(cur_root) / fname
-            try:
-                st = fpath.lstat()
-            except OSError:
-                continue
-            if os.path.isfile(str(fpath)):
-                file_count += 1
-                total_bytes += st.st_size
+    stack: List[Tuple[str, bool]] = [(str(mount_root), True)]
+    while stack:
+        cur_dir, is_root = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    if is_root and entry.name.lower() in _IGNORED_LOWER:
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, False))
+                        elif entry.is_file(follow_symlinks=False):
+                            file_count += 1
+                            total_bytes += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return file_count, total_bytes
 
 
