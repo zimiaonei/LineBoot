@@ -13,7 +13,28 @@ def sanitize_fat32_label(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_\-]", "", (raw or "").upper())
     if not cleaned:
         cleaned = "LINEBOOT"
+    if len(cleaned) <= 11:
+        return cleaned
+    m = re.search(r"-\d+$", cleaned)
+    if m and len(m.group(0)) < 11:
+        suf = m.group(0)
+        return cleaned[: 11 - len(suf)] + suf
     return cleaned[:11]
+
+
+def make_unique_fat32_label(raw: str, used: set) -> str:
+    base = sanitize_fat32_label(raw)
+    if base.lower() not in used:
+        used.add(base.lower())
+        return base
+    seq = 2
+    while True:
+        suf = f"-{seq}"
+        cand = base[: 11 - len(suf)] + suf
+        if cand.lower() not in used:
+            used.add(cand.lower())
+            return cand
+        seq += 1
 
 
 def _find_grub_cfg_files(root_dir: Path) -> List[Path]:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -318,6 +319,15 @@ def _run_powershell(script: str, timeout: int = 60) -> str:
     if proc.returncode != 0:
         raise DiskOperationError(f"PowerShell failed ({proc.returncode}): {proc.stderr.strip()}")
     return proc.stdout.strip()
+
+
+def _parse_fat32_volume_uuid(vbr: bytes) -> Optional[str]:
+    if len(vbr) < 90 or b"FAT32" not in vbr[82:90]:
+        return None
+    serial = struct.unpack_from("<I", vbr, 67)[0]
+    if serial == 0:
+        return None
+    return f"{(serial >> 16) & 0xFFFF:04X}-{serial & 0xFFFF:04X}"
 
 
 def _disk_num_from_id(disk_id: str) -> int:
@@ -647,6 +657,11 @@ class WindowsDiskBackend(DiskBackend):
                 f"-FileSystem FAT32 -NewFileSystemLabel '{safe_lbl}' -Confirm:$false -Force | Out-Null",
                 timeout=120,
             )
+            disk_after = self.get_disk_info(disk_id)
+            part = next((p for p in disk_after.partitions if p.index == part_index), None)
+            if part is not None:
+                vbr = self.read_partition_header(disk_id, part, 512)
+                return _parse_fat32_volume_uuid(vbr)
             return None
         except DiskOperationError:
             # Fallback to pure-Python FAT32 formatter directly onto partition byte range
@@ -654,7 +669,18 @@ class WindowsDiskBackend(DiskBackend):
             if part is None:
                 raise
             with self.open_partition_raw_writer(disk_id, part_index) as writer:
-                return format_fat32_stream(writer, part.size_bytes, volume_label=safe_lbl)
+                vol_uuid = format_fat32_stream(writer, part.size_bytes, volume_label=safe_lbl)
+            k32 = _get_kernel32()
+            handle = self._open_disk_handle(disk_num, write=True)
+            try:
+                ret = wintypes.DWORD(0)
+                k32.DeviceIoControl(
+                    handle, IOCTL_DISK_UPDATE_PROPERTIES, None, 0, None, 0, ctypes.byref(ret), None
+                )
+            finally:
+                k32.CloseHandle(handle)
+            time.sleep(0.8)
+            return vol_uuid
 
     def mount_partition(self, disk_id: str, part_index: int) -> Path:
         disk_num = _disk_num_from_id(disk_id)
@@ -665,9 +691,10 @@ class WindowsDiskBackend(DiskBackend):
             "  $free = [char[]](90..68) | Where-Object { $used -notcontains $_ } | Select-Object -First 1; "
             "  if (-not $free) { throw 'No free drive letter' }; "
             f"  Add-PartitionAccessPath -DiskNumber {disk_num} -PartitionNumber {part_index} -AccessPath \"${{free}}:\\\" | Out-Null; "
-            "  Start-Sleep -Milliseconds 400; "
-            "  Write-Output $free "
-            "} else { Write-Output $p.DriveLetter }"
+            "  $dl = $free "
+            "} else { $dl = $p.DriveLetter }; "
+            "for ($i = 0; $i -lt 25; $i++) { if (Test-Path \"${dl}:\\\") { break }; Start-Sleep -Milliseconds 200 }; "
+            "Write-Output $dl"
         ).strip().rstrip(":\\")
         if not dl or len(dl) != 1:
             raise DiskOperationError(f"无法挂载磁盘 {disk_num} 分区 {part_index}")

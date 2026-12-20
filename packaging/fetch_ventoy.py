@@ -47,9 +47,12 @@ def _is_safe_member_path(dest_root: Path, member_name: str) -> bool:
     parts = [p for p in norm.split("/") if p]
     if any(p == ".." for p in parts):
         return False
-    target = (dest_root / norm).resolve()
-    root_r = dest_root.resolve()
-    return target == root_r or str(target).startswith(str(root_r) + os.sep)
+    t_norm = os.path.normcase(str((dest_root / norm).resolve()))
+    r_norm = os.path.normcase(str(dest_root.resolve()))
+    try:
+        return os.path.commonpath([r_norm, t_norm]) == r_norm
+    except ValueError:
+        return False
 
 
 def _download_with_verify(filename: str, expected_sha256: str, archives_dir: Path) -> Path:

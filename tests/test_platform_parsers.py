@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import json
 import os
 from ctypes import wintypes
 import pytest
 
+from lineboot.core.fat_reader import format_fat32_stream
 from lineboot.core.models import DiskInfo
 from lineboot.core.platform.base import UnsafeDiskError, assert_safe_target_disk
 from lineboot.core.platform.linux import (
@@ -17,6 +19,7 @@ from lineboot.core.platform.windows import (
     PARTITION_INFORMATION_EX,
     WindowsDiskBackend,
     _get_kernel32,
+    _parse_fat32_volume_uuid,
     parse_windows_backup_volumes_json,
     parse_windows_disks_json,
 )
@@ -154,3 +157,12 @@ def test_windows_kernel32_prototypes_and_ventoy_lock() -> None:
         assert k32.WriteFile.restype == wintypes.BOOL
         assert k32.SetFilePointerEx.restype == wintypes.BOOL
         assert k32.FlushFileBuffers.restype == wintypes.BOOL
+
+
+def test_parse_fat32_volume_uuid_matches_format_fat32_stream() -> None:
+    buf = io.BytesIO()
+    expected_uuid = format_fat32_stream(buf, 64 * 1024 * 1024, volume_label="KYLIN-ARM-1")
+    buf.seek(0)
+    vbr = buf.read(512)
+    assert _parse_fat32_volume_uuid(vbr) == expected_uuid
+    assert _parse_fat32_volume_uuid(b"\x00" * 512) is None

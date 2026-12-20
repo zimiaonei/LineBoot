@@ -428,6 +428,17 @@ class _FatReader:
         return self._read_chain(start_cluster, max_size=size)
 
 
+def _is_within_dir(target: Path, root: Path, allow_equal: bool = False) -> bool:
+    t_norm = os.path.normcase(str(target.resolve()))
+    r_norm = os.path.normcase(str(root.resolve()))
+    try:
+        if os.path.commonpath([r_norm, t_norm]) != r_norm:
+            return False
+    except ValueError:
+        return False
+    return True if allow_equal else (t_norm != r_norm)
+
+
 def _is_safe_rel_path(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
     if norm.startswith("/") or ":" in norm:
@@ -457,7 +468,7 @@ def extract_fat_image(image_bytes: bytes, dest_dir: Path, prefix: str = "") -> L
         if pref_norm and not (rel.lower() == pref_norm or rel.lower().startswith(pref_norm + "/")):
             continue
         target = (dest_root / rel).resolve()
-        if not str(target).startswith(str(dest_root) + os.sep):
+        if not _is_within_dir(target, dest_root, allow_equal=False):
             raise ValueError(f"Unsafe extraction target outside dest_dir: {rel!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(reader.read_file(start_cluster, file_size))

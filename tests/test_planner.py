@@ -4,6 +4,7 @@ from pathlib import Path
 
 from lineboot.core.fat32_tools import (
     inject_same_arch_chainload_entries,
+    make_unique_fat32_label,
     patch_grub_cfg_for_fat32,
     sanitize_fat32_label,
     write_split_boot_stub_grub_cfg,
@@ -134,7 +135,7 @@ def test_patch_grub_cfg_for_fat32_and_split_stub(tmp_path: Path) -> None:
     patched = patch_grub_cfg_for_fat32(tmp_path, "Kylin-Desktop-V10-SP1", "KYLIN-LA64-1")
     assert patched == [cfg]
     assert cfg.with_suffix(".cfg.orig").read_text(encoding="utf-8") == orig
-    assert "CDLABEL=KYLIN-LA64-" in cfg.read_text(encoding="utf-8")
+    assert "CDLABEL=KYLIN-LA6-1" in cfg.read_text(encoding="utf-8")
 
     stub = tmp_path / "stub"
     written = write_split_boot_stub_grub_cfg(stub, "Kylin-Desktop-V10-SP1-LA64", "/casper/vmlinuz")
@@ -143,3 +144,17 @@ def test_patch_grub_cfg_for_fat32_and_split_stub(tmp_path: Path) -> None:
     content = (stub / "EFI" / "BOOT" / "grub.cfg").read_text(encoding="utf-8")
     assert 'search --no-floppy --set=root --label "Kylin-Desktop-V10-SP1-LA64"' in content
     assert 'search --no-floppy --set=root --file "/casper/vmlinuz"' in content
+
+
+def test_sanitize_and_unique_fat32_labels_preserve_sequence() -> None:
+    l1 = sanitize_fat32_label("KYLIN-ARM64-1")
+    l2 = sanitize_fat32_label("KYLIN-ARM64-2")
+    assert l1 != l2
+    assert len(l1) <= 11 and len(l2) <= 11
+    assert l1.endswith("-1") and l2.endswith("-2")
+
+    used = set()
+    u1 = make_unique_fat32_label("麒麟", used)
+    u2 = make_unique_fat32_label("麒麟", used)
+    assert u1 != u2
+    assert len(u1) <= 11 and len(u2) <= 11

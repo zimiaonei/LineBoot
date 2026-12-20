@@ -17,8 +17,8 @@ from lineboot.core.boot_diag import (
 )
 from lineboot.core.fat32_tools import (
     inject_same_arch_chainload_entries,
+    make_unique_fat32_label,
     patch_grub_cfg_for_fat32,
-    sanitize_fat32_label,
     write_split_boot_stub_grub_cfg,
 )
 from lineboot.core.iso_inspector import (
@@ -210,12 +210,14 @@ class MixFlashEngine:
             # 3. Write tail partitions
             total_tail = max(1, len(plan.tail_partitions))
             boot_entries_by_arch: Dict[CpuArch, List[Tuple[int, str, str, str]]] = {}
+            used_fat_labels = set()
 
             for idx, part_plan in enumerate(plan.tail_partitions):
                 if cancel_event is not None and cancel_event.is_set():
                     return TaskResult(disk_id, TaskStatus.CANCELLED, "已取消", backup_receipt=backup_receipt)
 
                 frac = 0.25 + 0.45 * (idx / total_tail)
+                part_span = 0.45 / total_tail
                 self._emit(
                     progress_cb,
                     disk_id,
@@ -227,15 +229,38 @@ class MixFlashEngine:
                 if iso is None:
                     continue
 
+                def _ext_prog(
+                    d_b: int,
+                    t_b: int,
+                    _base: float = frac,
+                    _span: float = part_span,
+                    _name: str = part_plan.name,
+                ) -> None:
+                    sub = (d_b / t_b) if t_b > 0 else 1.0
+                    self._emit(
+                        progress_cb,
+                        disk_id,
+                        TaskStatus.WRITING_TAIL,
+                        _base + _span * sub,
+                        f"解包 {_name}: {int(sub * 100)}%",
+                        d_b,
+                        t_b,
+                    )
+
                 if part_plan.role == "tail_fat32":
                     created = self.backend.create_gpt_partition(
                         disk_id, part_plan.size_bytes, GPT_TYPE_BASIC_DATA, part_plan.name
                     )
-                    fat_lbl = sanitize_fat32_label(part_plan.name)
+                    fat_lbl = make_unique_fat32_label(part_plan.name, used_fat_labels)
                     vol_uuid = self.backend.format_fat32(disk_id, created.index, fat_lbl)
                     mnt = self.backend.mount_partition(disk_id, created.index)
                     try:
-                        extract_iso_to_dir(iso.path, mnt)
+                        extract_iso_to_dir(
+                            iso.path,
+                            mnt,
+                            progress_cb=_ext_prog,
+                            cancel_event=cancel_event,
+                        )
                         if iso.efi_in_eltorito or not (mnt / "EFI" / "BOOT").exists():
                             extract_eltorito_efi(iso.path, mnt)
                         patch_grub_cfg_for_fat32(mnt, iso.volume_label, fat_lbl, volume_uuid=vol_uuid)
@@ -261,11 +286,17 @@ class MixFlashEngine:
                     created = self.backend.create_gpt_partition(
                         disk_id, part_plan.size_bytes, GPT_TYPE_BASIC_DATA, part_plan.name
                     )
-                    fat_lbl = sanitize_fat32_label(part_plan.name)
+                    fat_lbl = make_unique_fat32_label(part_plan.name, used_fat_labels)
                     vol_uuid = self.backend.format_fat32(disk_id, created.index, fat_lbl)
                     mnt = self.backend.mount_partition(disk_id, created.index)
                     try:
-                        extract_iso_to_dir(iso.path, mnt, only_prefixes=["EFI", "efi"])
+                        extract_iso_to_dir(
+                            iso.path,
+                            mnt,
+                            only_prefixes=["EFI", "efi"],
+                            progress_cb=_ext_prog,
+                            cancel_event=cancel_event,
+                        )
                         if iso.efi_in_eltorito or not (mnt / "EFI" / "BOOT").exists():
                             extract_eltorito_efi(iso.path, mnt)
                         write_split_boot_stub_grub_cfg(

@@ -22,6 +22,7 @@ _LOONGARCH_EFI_NAMES = (
 )
 _ARM64_EFI_NAMES = ("bootaa64.efi", "grubaa64.efi")
 _X86_64_EFI_NAMES = ("bootx64.efi", "grubx64.efi")
+_ISO_EXTRACT_BLOCK = 4 * 1024 * 1024
 
 
 class UnsupportedImageError(ValueError):
@@ -34,6 +35,17 @@ def _strip_iso_version(name: str) -> str:
     if name.endswith("."):
         name = name[:-1]
     return name
+
+
+def _is_within_dir(target: Path, root: Path, allow_equal: bool = False) -> bool:
+    t_norm = os.path.normcase(str(target.resolve()))
+    r_norm = os.path.normcase(str(root.resolve()))
+    try:
+        if os.path.commonpath([r_norm, t_norm]) != r_norm:
+            return False
+    except ValueError:
+        return False
+    return True if allow_equal else (t_norm != r_norm)
 
 
 def _validate_safe_iso_rel_path(rel_path: str) -> str:
@@ -57,8 +69,18 @@ def _detect_arch_from_efi_paths(efi_paths: List[str]) -> CpuArch:
     return CpuArch.UNKNOWN
 
 
+def _is_iso_symlink(child) -> bool:
+    fn = getattr(child, "is_symlink", None)
+    return bool(fn()) if callable(fn) else False
+
+
+def _is_iso_regular_file(child) -> bool:
+    fn = getattr(child, "is_file", None)
+    return bool(fn()) if callable(fn) else (not child.is_dir())
+
+
 def _iter_iso_entries(iso: pycdlib.PyCdlib) -> Tuple[str, List[Tuple[str, str, int]]]:
-    """Return (mode_kw, [(iso_path, display_rel_path, size_bytes), ...]) for all files."""
+    """Return (mode_kw, [(iso_path, display_rel_path, size_bytes), ...]) for all regular files."""
     if iso.has_rock_ridge():
         mode = "rr_path"
     elif iso.has_joliet():
@@ -67,60 +89,71 @@ def _iter_iso_entries(iso: pycdlib.PyCdlib) -> Tuple[str, List[Tuple[str, str, i
         mode = "iso_path"
 
     entries: List[Tuple[str, str, int]] = []
-    # Walk using ISO paths so we always have exact iso_path for extraction, while
-    # collecting RockRidge/Joliet display names when available.
-    children_cache: dict = {}
 
-    def walk_rec(cur_iso_dir: str, cur_disp_dir: str) -> None:
-        for child in iso.list_children(iso_path=cur_iso_dir):
-            if child.is_dot() or child.is_dotdot():
+    def walk_rr(cur_rr_dir: str, cur_disp_dir: str) -> None:
+        for child in iso.list_children(rr_path=cur_rr_dir):
+            if child.is_dot() or child.is_dotdot() or _is_iso_symlink(child):
                 continue
-            raw_iso_ident = child.file_identifier().decode("ascii", errors="ignore")
-            child_iso_path = (cur_iso_dir.rstrip("/") + "/" + raw_iso_ident) if cur_iso_dir != "/" else "/" + raw_iso_ident
-
-            disp_name = _strip_iso_version(raw_iso_ident)
-            if iso.has_rock_ridge() and child.rock_ridge is not None:
+            disp_name = _strip_iso_version(child.file_identifier().decode("ascii", errors="ignore"))
+            if child.rock_ridge is not None:
                 rr_name = child.rock_ridge.name()
                 if isinstance(rr_name, bytes):
                     disp_name = rr_name.decode("utf-8", errors="replace")
                 elif isinstance(rr_name, str) and rr_name:
                     disp_name = rr_name
-            elif iso.has_joliet():
-                try:
-                    j_ident = child.file_identifier()
-                    # When walking via iso_path, joliet names are in separate PVD tree.
-                    if isinstance(j_ident, bytes):
-                        disp_name = _strip_iso_version(j_ident.decode("ascii", errors="ignore"))
-                except Exception:
-                    pass
-
+            if not disp_name:
+                continue
+            child_rr_path = (cur_rr_dir.rstrip("/") + "/" + disp_name) if cur_rr_dir != "/" else "/" + disp_name
             rel_disp = f"{cur_disp_dir}/{disp_name}" if cur_disp_dir else disp_name
             if child.is_dir():
-                walk_rec(child_iso_path, rel_disp)
-            else:
+                walk_rr(child_rr_path, rel_disp)
+            elif _is_iso_regular_file(child):
                 size = child.get_data_length()
+                if size > 0 and getattr(child, "inode", None) is None:
+                    continue
+                entries.append((child_rr_path, rel_disp, size))
+
+    def walk_joliet(cur_j_dir: str, cur_disp_dir: str) -> None:
+        for child in iso.list_children(joliet_path=cur_j_dir):
+            if child.is_dot() or child.is_dotdot() or _is_iso_symlink(child):
+                continue
+            raw_name = child.file_identifier()
+            name = raw_name.decode("utf-16-be", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
+            name = _strip_iso_version(name)
+            if not name:
+                continue
+            j_path = (cur_j_dir.rstrip("/") + "/" + name) if cur_j_dir != "/" else "/" + name
+            rel_disp = f"{cur_disp_dir}/{name}" if cur_disp_dir else name
+            if child.is_dir():
+                walk_joliet(j_path, rel_disp)
+            elif _is_iso_regular_file(child):
+                size = child.get_data_length()
+                if size > 0 and getattr(child, "inode", None) is None:
+                    continue
+                entries.append((j_path, rel_disp, size))
+
+    def walk_iso(cur_iso_dir: str, cur_disp_dir: str) -> None:
+        for child in iso.list_children(iso_path=cur_iso_dir):
+            if child.is_dot() or child.is_dotdot() or _is_iso_symlink(child):
+                continue
+            raw_iso_ident = child.file_identifier().decode("ascii", errors="ignore")
+            child_iso_path = (cur_iso_dir.rstrip("/") + "/" + raw_iso_ident) if cur_iso_dir != "/" else "/" + raw_iso_ident
+            disp_name = _strip_iso_version(raw_iso_ident)
+            rel_disp = f"{cur_disp_dir}/{disp_name}" if cur_disp_dir else disp_name
+            if child.is_dir():
+                walk_iso(child_iso_path, rel_disp)
+            elif _is_iso_regular_file(child):
+                size = child.get_data_length()
+                if size > 0 and getattr(child, "inode", None) is None:
+                    continue
                 entries.append((child_iso_path, rel_disp, size))
 
-    if mode == "joliet_path" and not iso.has_rock_ridge():
-        # Walk Joliet tree natively to preserve long/mixed-case filenames
-        def walk_joliet(cur_j_dir: str, cur_disp_dir: str) -> None:
-            for child in iso.list_children(joliet_path=cur_j_dir):
-                if child.is_dot() or child.is_dotdot():
-                    continue
-                raw_name = child.file_identifier()
-                name = raw_name.decode("utf-16-be", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
-                name = _strip_iso_version(name)
-                j_path = (cur_j_dir.rstrip("/") + "/" + name) if cur_j_dir != "/" else "/" + name
-                rel_disp = f"{cur_disp_dir}/{name}" if cur_disp_dir else name
-                if child.is_dir():
-                    walk_joliet(j_path, rel_disp)
-                else:
-                    entries.append((j_path, rel_disp, child.get_data_length()))
-
+    if mode == "rr_path":
+        walk_rr("/", "")
+    elif mode == "joliet_path":
         walk_joliet("/", "")
     else:
-        walk_rec("/", "")
-    _ = children_cache
+        walk_iso("/", "")
     return mode, entries
 
 
@@ -390,6 +423,7 @@ def extract_iso_to_dir(
     dest_dir: Path,
     only_prefixes: Optional[List[str]] = None,
     progress_cb: Optional[Callable[[int, int], None]] = None,
+    cancel_event=None,
 ) -> int:
     """Extract ISO contents (or matching prefixes) safely into dest_dir."""
     dest_root = Path(dest_dir).resolve()
@@ -415,16 +449,36 @@ def extract_iso_to_dir(
 
         total_bytes = sum(sz for _sp, _sr, sz in selected)
         done_bytes = 0
-        for src_path, safe_rel, _size in selected:
+        for src_path, safe_rel, size in selected:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("任务已取消")
             target = (dest_root / safe_rel).resolve()
-            if not str(target).startswith(str(dest_root) + os.sep):
+            if not _is_within_dir(target, dest_root, allow_equal=False):
                 raise ValueError(f"Unsafe extraction target outside dest_dir: {safe_rel!r}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("wb") as out_fp:
-                if mode == "joliet_path":
-                    iso.get_file_from_iso_fp(out_fp, joliet_path=src_path)
+            if size == 0:
+                with target.open("wb"):
+                    pass
+                if progress_cb is not None:
+                    progress_cb(done_bytes, total_bytes)
+                continue
+            skip_symlink = False
+            try:
+                with target.open("wb") as out_fp:
+                    iso.get_file_from_iso_fp(
+                        out_fp,
+                        blocksize=_ISO_EXTRACT_BLOCK,
+                        **{mode: src_path},
+                    )
+            except pycdlib.pycdlibexception.PyCdlibInvalidInput as exc:
+                if "symlink" in str(exc).lower():
+                    skip_symlink = True
                 else:
-                    iso.get_file_from_iso_fp(out_fp, iso_path=src_path)
+                    raise
+            if skip_symlink:
+                if target.exists():
+                    target.unlink()
+                continue
             done_bytes += target.stat().st_size
             if progress_cb is not None:
                 progress_cb(done_bytes, total_bytes)
