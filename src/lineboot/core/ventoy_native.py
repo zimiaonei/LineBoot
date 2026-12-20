@@ -248,18 +248,34 @@ def install_ventoy_gpt_native(
         attributes=0,
     )
 
-    boot_code = bundle.boot_img.read_bytes()[:440]
-    core_img = lzma.decompress(bundle.core_img_xz.read_bytes())
+    boot_code = bytearray(bundle.boot_img.read_bytes()[:440])
+    core_raw = lzma.decompress(bundle.core_img_xz.read_bytes())
     disk_img = lzma.decompress(bundle.disk_img_xz.read_bytes())
 
     max_core_bytes = (ALIGN_1MIB_SECTORS - 34) * SECTOR_SIZE  # 2014 * 512
-    if len(core_img) > max_core_bytes:
-        raise ValueError(f"core.img 大小超过 GPT 间隙上限 ({len(core_img)} > {max_core_bytes})")
+    if len(core_raw) > max_core_bytes:
+        # Official Ventoy core.img.xz is padded to 2047 sectors for MBR (LBA 1..2047);
+        # VentoyWorker.sh writes only the first 2014 sectors at LBA 34 for GPT.
+        trailing = core_raw[max_core_bytes:]
+        if any(trailing):
+            raise ValueError(
+                f"core.img 有效载荷超过 GPT 间隙上限 ({len(core_raw)} > {max_core_bytes})"
+            )
+        core_raw = core_raw[:max_core_bytes]
+
+    core_buf = bytearray(core_raw)
+    # Match official VentoyWorker.sh GPT bootstrap offset patches:
+    # byte 92 in boot.img: 0x01 -> 0x22 (LBA 34), byte 500 in core.img (offset 17908): 0x02 -> 0x23 (LBA 35)
+    if len(boot_code) > 92 and boot_code[92] == 0x01 and len(core_buf) > 500 and core_buf[500] == 0x02:
+        boot_code[92] = 0x22
+        core_buf[500] = 0x23
+    core_img = bytes(core_buf)
+
     max_vtoyefi_bytes = VTOYEFI_SECTORS * SECTOR_SIZE
     if len(disk_img) > max_vtoyefi_bytes:
         raise ValueError(f"ventoy.disk.img 大小超过 32 MiB ({len(disk_img)} > {max_vtoyefi_bytes})")
 
-    mbr = build_protective_mbr(total_sectors, boot_code_440=boot_code)
+    mbr = build_protective_mbr(total_sectors, boot_code_440=bytes(boot_code))
     primary_gpt, backup_gpt = build_gpt_tables(total_sectors, [p1, p2])
 
     with Path(device_path).open("r+b") as fp:

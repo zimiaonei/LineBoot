@@ -6,9 +6,18 @@ project_root = Path(SPECPATH).resolve().parents[1]
 src_dir = project_root / "src"
 
 datas = []
-vendor_ventoy = project_root / "vendor" / "ventoy"
-if vendor_ventoy.exists():
-    datas.append((str(vendor_ventoy), "vendor/ventoy"))
+vendor_ventoy_root = project_root / "vendor" / "ventoy"
+win_ventoy_dir = vendor_ventoy_root / "windows"
+if win_ventoy_dir.exists():
+    datas.append((str(win_ventoy_dir), "vendor/ventoy"))
+elif vendor_ventoy_root.exists():
+    for item in vendor_ventoy_root.iterdir():
+        if item.name.lower() in ("linux", "archives"):
+            continue
+        if item.is_dir():
+            datas.append((str(item), f"vendor/ventoy/{item.name}"))
+        elif item.is_file():
+            datas.append((str(item), "vendor/ventoy"))
 
 hiddenimports = [
     "lineboot.core.platform.windows",

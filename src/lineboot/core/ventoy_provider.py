@@ -8,7 +8,7 @@ import tarfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 
 @dataclass
@@ -51,18 +51,39 @@ def save_app_config(cfg: Dict, config_path: Optional[Path] = None) -> None:
     path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _probe_bundle_dir(root: Path) -> Optional[VentoyBundle]:
-    if not root.exists() or not root.is_dir():
-        return None
-    # Allow one level of nested ventoy-X.Y.Z directory
-    candidates = [root]
+def _expand_root(d: Path) -> List[Path]:
+    cands = [d]
     try:
-        for child in root.iterdir():
-            if child.is_dir() and "ventoy" in child.name.lower():
-                candidates.append(child)
+        children = sorted(
+            [c for c in d.iterdir() if c.is_dir() and "ventoy" in c.name.lower()],
+            key=lambda p: p.name.lower(),
+        )
+        cands.extend(children)
     except OSError:
         pass
+    return cands
 
+
+def _probe_bundle_dir(root: Path, prefer_platform: Optional[str] = None) -> Optional[VentoyBundle]:
+    if not root.exists() or not root.is_dir():
+        return None
+    if prefer_platform is None:
+        prefer_platform = "windows" if os.name == "nt" else "linux"
+
+    if prefer_platform == "windows":
+        raw_cands = _expand_root(root / "windows") + _expand_root(root) + _expand_root(root / "linux")
+    else:
+        raw_cands = _expand_root(root / "linux") + _expand_root(root) + _expand_root(root / "windows")
+
+    candidates: List[Path] = []
+    seen = set()
+    for c in raw_cands:
+        key = os.path.normcase(str(c))
+        if key not in seen and c.exists() and c.is_dir():
+            seen.add(key)
+            candidates.append(c)
+
+    first_valid: Optional[VentoyBundle] = None
     for cand in candidates:
         win_cli = cand / "Ventoy2Disk.exe"
         linux_sh = cand / "Ventoy2Disk.sh"
@@ -83,7 +104,10 @@ def _probe_bundle_dir(root: Path) -> Optional[VentoyBundle]:
                 version = ver_file.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0]
             except Exception:
                 version = "unknown"
-        return VentoyBundle(
+        elif cand.name.lower().startswith("ventoy-"):
+            version = cand.name[7:] or "unknown"
+
+        bundle = VentoyBundle(
             root_dir=cand.resolve(),
             version=version,
             has_windows_cli=has_win,
@@ -92,7 +116,13 @@ def _probe_bundle_dir(root: Path) -> Optional[VentoyBundle]:
             core_img_xz=core_xz.resolve() if core_xz.exists() else None,
             disk_img_xz=disk_xz.resolve() if disk_xz.exists() else None,
         )
-    return None
+        if first_valid is None:
+            first_valid = bundle
+        if prefer_platform == "windows" and has_win:
+            return bundle
+        if prefer_platform == "linux" and (has_linux or has_native_imgs):
+            return bundle
+    return first_valid
 
 
 def _default_app_dir() -> Path:
@@ -105,14 +135,22 @@ def find_ventoy_bundle(
     app_dir: Optional[Path] = None,
     config_path: Optional[Path] = None,
 ) -> Optional[VentoyBundle]:
-    base_dir = Path(app_dir) if app_dir else _default_app_dir()
     cfg = load_app_config(config_path)
 
-    search_roots = [base_dir / "vendor" / "ventoy"]
+    search_roots: List[Path] = []
     configured = cfg.get("ventoy_dir")
     if configured:
         search_roots.append(Path(configured))
-    search_roots.append(_default_cache_dir())
+
+    if app_dir is not None:
+        search_roots.append(Path(app_dir) / "vendor" / "ventoy")
+    else:
+        search_roots.append(_default_app_dir() / "vendor" / "ventoy")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if getattr(sys, "frozen", False) and meipass:
+            search_roots.append(Path(meipass) / "vendor" / "ventoy")
+        search_roots.append(Path(__file__).resolve().parents[2] / "vendor" / "ventoy")
+        search_roots.append(_default_cache_dir())
 
     for root in search_roots:
         bundle = _probe_bundle_dir(root)

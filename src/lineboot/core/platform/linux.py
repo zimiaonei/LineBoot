@@ -318,7 +318,14 @@ class LinuxDiskBackend(DiskBackend):
                 str(int(max(0, reserve_mb))),
                 disk.device_path,
             ]
-            proc = subprocess.run(cmd, input="y\ny\n", capture_output=True, text=True, timeout=180)
+            proc = subprocess.run(
+                cmd,
+                input="y\ny\n",
+                cwd=str(bundle.root_dir),
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
             if proc.returncode != 0:
                 raise DiskOperationError(f"Ventoy2Disk.sh 失败: {proc.stderr.strip() or proc.stdout.strip()}")
             subprocess.run(["udevadm", "settle"], capture_output=True)
