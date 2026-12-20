@@ -164,7 +164,10 @@ def import_local_ventoy_source(source: Path, cache_dir: Optional[Path] = None) -
                     raise ValueError(f"Unsafe path in Ventoy archive: {member.name!r}")
                 if member.issym() or member.islnk():
                     continue
-                tf.extract(member, str(target_root))
+                if sys.version_info >= (3, 12):
+                    tf.extract(member, str(target_root), filter="data")
+                else:
+                    tf.extract(member, str(target_root))
     else:
         raise ValueError("仅支持 Ventoy 解压目录、.zip 或 .tar.gz/.tgz 压缩包")
 

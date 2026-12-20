@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=LineBoot
+Name[zh_CN]=LineBoot 装机盘工具
+Comment=Minimalist GPT Ventoy + Multi-Partition USB Creator & Cloner
+Comment[zh_CN]=极简线条风 GPT Ventoy + 末尾多独立分区装机与克隆工具
+Exec=lineboot
+Terminal=false
+Type=Application
+Categories=System;Utility;
+Icon=drive-removable-media
+StartupNotify=true
