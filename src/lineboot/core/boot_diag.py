@@ -253,10 +253,6 @@ def build_initrd_diag_overlay(marker_filename: str, part_name: str) -> bytes:
     dirs = [
         "scripts",
         "scripts/panic",
-        "lib",
-        "lib/dracut",
-        "lib/dracut/hooks",
-        "lib/dracut/hooks/emergency",
         "usr",
         "usr/lib",
         "usr/lib/dracut",
@@ -268,13 +264,6 @@ def build_initrd_diag_overlay(marker_filename: str, part_name: str) -> bytes:
         (
             "scripts/panic/99lineboot_log",
             _build_collector_shell_script(marker_filename, part_name, "initramfs-tools/panic"),
-            file_mode,
-        )
-    )
-    entries.append(
-        (
-            "lib/dracut/hooks/emergency/99-lineboot-log.sh",
-            _build_collector_shell_script(marker_filename, part_name, "dracut/emergency"),
             file_mode,
         )
     )
@@ -306,11 +295,68 @@ def _find_grub_cfgs(boot_dir: Path) -> List[Path]:
     return found
 
 
-def _build_grub_header_block(marker_filename: str) -> str:
-    return "\n".join(
+def _find_child_dir_ci(parent: Path, name: str) -> Optional[Path]:
+    if not parent.exists() or not parent.is_dir():
+        return None
+    target_low = name.lower()
+    for child in parent.iterdir():
+        if child.is_dir() and child.name.lower() == target_low:
+            return child
+    return None
+
+
+def detect_grub_loadenv_support(boot_dir: Path) -> Tuple[bool, bool]:
+    """Return (can_save_env, has_loadenv_mod) for the GRUB binaries/modules in boot_dir."""
+    root = Path(boot_dir)
+    boot_sub = _find_child_dir_ci(root, "boot")
+    grub_dir = _find_child_dir_ci(boot_sub, "grub") if boot_sub is not None else None
+    if grub_dir is not None:
+        for item in grub_dir.rglob("*"):
+            if item.is_file() and item.name.lower() == "loadenv.mod":
+                return True, True
+
+    efi_dir = _find_child_dir_ci(root, "EFI")
+    efi_boot = _find_child_dir_ci(efi_dir, "BOOT") if efi_dir is not None else None
+    real_efi_count = 0
+    if efi_boot is not None:
+        for item in efi_boot.iterdir():
+            if not item.is_file() or not item.name.lower().endswith(".efi"):
+                continue
+            try:
+                if item.stat().st_size < 65536:
+                    continue
+                blob = item.read_bytes()
+            except OSError:
+                continue
+            if blob[:2] != b"MZ":
+                continue
+            real_efi_count += 1
+            if b"save_env" in blob:
+                return True, False
+    if real_efi_count > 0:
+        return False, False
+    return True, True
+
+
+def _build_grub_header_block(
+    marker_filename: str,
+    can_save_env: bool = True,
+    has_loadenv_mod: bool = True,
+) -> str:
+    if not can_save_env:
+        return "\n".join(
+            [
+                _HEADER_BEGIN,
+                "# GRUB binary has no save_env; skipping grubenv writes",
+                _HEADER_END,
+                "",
+            ]
+        )
+    lines = [_HEADER_BEGIN]
+    if has_loadenv_mod:
+        lines.append("insmod loadenv")
+    lines.extend(
         [
-            _HEADER_BEGIN,
-            "insmod loadenv",
             f'search --no-floppy --set=lb_env_dev --file "/EFI/BOOT/{marker_filename}"',
             "if [ -n \"$lb_env_dev\" ]; then",
             f"    set lb_env=\"($lb_env_dev)/{GRUBENV_REL}\"",
@@ -324,9 +370,17 @@ def _build_grub_header_block(marker_filename: str) -> str:
             "",
         ]
     )
+    return "\n".join(lines)
 
 
-def _instrument_grub_cfg_text(text: str, marker_filename: str, orig_rel_path: str, add_overlay: bool) -> str:
+def _instrument_grub_cfg_text(
+    text: str,
+    marker_filename: str,
+    orig_rel_path: str,
+    add_overlay: bool,
+    can_save_env: bool = True,
+    has_loadenv_mod: bool = True,
+) -> str:
     # Remove any previous injected header / fallback block for idempotency
     hdr_re = re.compile(re.escape(_HEADER_BEGIN) + r".*?" + re.escape(_HEADER_END) + r"\n?", re.DOTALL)
     fb_re = re.compile(re.escape(_FALLBACK_BEGIN) + r".*?" + re.escape(_FALLBACK_END) + r"\n?", re.DOTALL)
@@ -358,15 +412,17 @@ def _instrument_grub_cfg_text(text: str, marker_filename: str, orig_rel_path: st
         lm = linux_re.match(line)
         if lm and "if ! " not in line:
             indent, cmd, rest = lm.group(1), lm.group(2), lm.group(3)
-            new_lines.append(
-                f"{indent}if [ -n \"$lb_env\" ]; then set lb_status=loading_kernel; save_env -f $lb_env lb_status; fi {already_instrumented_tag}"
-            )
+            if can_save_env:
+                new_lines.append(
+                    f"{indent}if [ -n \"$lb_env\" ]; then set lb_status=loading_kernel; save_env -f $lb_env lb_status; fi {already_instrumented_tag}"
+                )
             new_lines.append(f"{indent}if ! {cmd}{rest}; then {already_instrumented_tag}")
+            if can_save_env:
+                new_lines.append(
+                    f"{indent}    if [ -n \"$lb_env\" ]; then set lb_status=err_kernel_failed; save_env -f $lb_env lb_status; fi {already_instrumented_tag}"
+                )
             new_lines.append(
-                f"{indent}    if [ -n \"$lb_env\" ]; then set lb_status=err_kernel_failed; save_env -f $lb_env lb_status; fi {already_instrumented_tag}"
-            )
-            new_lines.append(
-                f'{indent}    echo "[LineBoot] 内核加载失败，已写入错误状态到 U 盘 (10 秒后继续)..." {already_instrumented_tag}'
+                f'{indent}    echo "[LineBoot] Kernel load failed (continuing in 10s)..." {already_instrumented_tag}'
             )
             new_lines.append(f"{indent}    sleep 10 {already_instrumented_tag}")
             new_lines.append(f"{indent}fi {already_instrumented_tag}")
@@ -377,17 +433,19 @@ def _instrument_grub_cfg_text(text: str, marker_filename: str, orig_rel_path: st
             if add_overlay and f"/{OVERLAY_REL}" not in rest:
                 rest = f"{rest} /{OVERLAY_REL}"
             new_lines.append(f"{indent}if ! {cmd}{rest}; then {already_instrumented_tag}")
+            if can_save_env:
+                new_lines.append(
+                    f"{indent}    if [ -n \"$lb_env\" ]; then set lb_status=err_initrd_failed; save_env -f $lb_env lb_status; fi {already_instrumented_tag}"
+                )
             new_lines.append(
-                f"{indent}    if [ -n \"$lb_env\" ]; then set lb_status=err_initrd_failed; save_env -f $lb_env lb_status; fi {already_instrumented_tag}"
-            )
-            new_lines.append(
-                f'{indent}    echo "[LineBoot] initrd 加载失败，已写入错误状态到 U 盘 (10 秒后继续)..." {already_instrumented_tag}'
+                f'{indent}    echo "[LineBoot] Initrd load failed (continuing in 10s)..." {already_instrumented_tag}'
             )
             new_lines.append(f"{indent}    sleep 10 {already_instrumented_tag}")
-            new_lines.append(f"{indent}else {already_instrumented_tag}")
-            new_lines.append(
-                f"{indent}    if [ -n \"$lb_env\" ]; then set lb_status=kernel_handed_off; save_env -f $lb_env lb_status; fi {already_instrumented_tag}"
-            )
+            if can_save_env:
+                new_lines.append(f"{indent}else {already_instrumented_tag}")
+                new_lines.append(
+                    f"{indent}    if [ -n \"$lb_env\" ]; then set lb_status=kernel_handed_off; save_env -f $lb_env lb_status; fi {already_instrumented_tag}"
+                )
             new_lines.append(f"{indent}fi {already_instrumented_tag}")
             continue
         new_lines.append(line)
@@ -396,7 +454,7 @@ def _instrument_grub_cfg_text(text: str, marker_filename: str, orig_rel_path: st
         [
             "",
             _FALLBACK_BEGIN,
-            'menuentry "[LineBoot] 纯净原版引导（跳过自动日志）" {',
+            'menuentry "[LineBoot] Original Boot (No Diagnostics)" {',
             f"    configfile {orig_rel_path}",
             "}",
             _FALLBACK_END,
@@ -405,7 +463,11 @@ def _instrument_grub_cfg_text(text: str, marker_filename: str, orig_rel_path: st
     )
 
     assembled = (
-        _build_grub_header_block(marker_filename)
+        _build_grub_header_block(
+            marker_filename,
+            can_save_env=can_save_env,
+            has_loadenv_mod=has_loadenv_mod,
+        )
         + "\n".join(new_lines).rstrip()
         + "\n"
         + fallback_block
@@ -429,6 +491,8 @@ def install_tail_boot_logging(
     efi_boot_dir = boot_dir / "EFI" / "BOOT"
     efi_boot_dir.mkdir(parents=True, exist_ok=True)
 
+    can_save_env, has_loadenv_mod = detect_grub_loadenv_support(boot_dir)
+
     safe_id = _safe_marker_id(part_name)
     marker_name = f".lb_marker_{safe_id}"
     (efi_boot_dir / marker_name).write_text(f"{part_name}\n", encoding="utf-8")
@@ -440,6 +504,7 @@ def install_tail_boot_logging(
             "lb_part": safe_id,
             "lb_arch": arch.value,
             "lb_mode": mode.value,
+            "lb_save_env": "ok" if can_save_env else "unsupported",
         }
     )
     env_path.write_bytes(env_bytes)
@@ -454,15 +519,30 @@ def install_tail_boot_logging(
             orig_rel = "/" + orig.relative_to(boot_dir).as_posix()
             cur_text = cfg.read_text(encoding="utf-8", errors="replace")
             if "# LB_INSTRUMENTED" not in cur_text:
-                new_text = _instrument_grub_cfg_text(cur_text, marker_name, orig_rel, add_overlay=True)
+                new_text = _instrument_grub_cfg_text(
+                    cur_text,
+                    marker_name,
+                    orig_rel,
+                    add_overlay=True,
+                    can_save_env=can_save_env,
+                    has_loadenv_mod=has_loadenv_mod,
+                )
                 cfg.write_text(new_text, encoding="utf-8", newline="\n")
             else:
                 # Still re-apply header/fallback idempotently without double-wrapping lines
                 hdr_re = re.compile(re.escape(_HEADER_BEGIN) + r".*?" + re.escape(_HEADER_END) + r"\n?", re.DOTALL)
                 stripped_hdr = hdr_re.sub("", cur_text)
-                cfg.write_text(_build_grub_header_block(marker_name) + stripped_hdr, encoding="utf-8", newline="\n")
+                cfg.write_text(
+                    _build_grub_header_block(
+                        marker_name,
+                        can_save_env=can_save_env,
+                        has_loadenv_mod=has_loadenv_mod,
+                    )
+                    + stripped_hdr,
+                    encoding="utf-8",
+                    newline="\n",
+                )
     elif mode == TailWriteMode.SPLIT_BOOT_RAW_ISO:
-        # Ensure stub grub.cfg gets env checkpoints via write_split_boot_stub_grub_cfg or already has them
         from lineboot.core.fat32_tools import write_split_boot_stub_grub_cfg
 
         write_split_boot_stub_grub_cfg(
@@ -470,6 +550,8 @@ def install_tail_boot_logging(
             iso_volume_label,
             fallback_kernel_path=fallback_kernel_path,
             marker_filename=marker_name,
+            enable_save_env=can_save_env,
+            has_loadenv_mod=has_loadenv_mod,
         )
     return env_path
 
@@ -641,7 +723,7 @@ def diagnose_partition_record(
             severity="error",
             title=f"GRUB 加载初始化内存盘 (initrd) 失败{arch_note}",
             advice=[
-                "尝试选择引导菜单中的「纯净原版引导（跳过自动日志）」排除叠加包兼容性问题。",
+                "尝试选择引导菜单中的「[LineBoot] Original Boot (No Diagnostics)」排除叠加包兼容性问题。",
                 "检查目标盘是否空间充足且写入完整。",
             ],
         )
@@ -674,6 +756,16 @@ def diagnose_partition_record(
             ],
         )
     if status == "never_booted":
+        advice = [
+            "若尚未拿去装机，属于正常初始状态；若开机进不去，说明卡在 BIOS/UEFI 阶段：",
+            "① 普通 / 兆芯 x86 电脑请在启动菜单选 Partition 2（VTOYEFI），不要选 Partition 1（数据区）或非 x86 的末尾独立分区；",
+            "② 若选 Partition 2 出现蓝屏「Verification failed: (0x1A) Security Violation」，请录入 VTOYEFI/ENROLL_THIS_KEY_IN_MOKMANAGER.cer 证书，或在 BIOS 中关闭 Secure Boot（安全启动）；",
+            "③ 龙芯 3A5000+ (loongarch64) / 华为麒麟 (arm64) 请在对应真机手动选择该镜像所在的末尾独立 Partition 分区号，并确认已插机箱后置原生 USB 2.0 接口。",
+        ]
+        if env_vars.get("lb_save_env") == "unsupported":
+            advice.append(
+                "注：该镜像内置的 GRUB 二进制不包含 save_env / loadenv 模块，因此不会更新 GRUB 阶段遥测状态（不影响正常引导）。"
+            )
         return PartitionDiagRecord(
             part_index=part_index,
             part_name=part_name,
@@ -682,12 +774,7 @@ def diagnose_partition_record(
             stage="never_booted",
             severity="info",
             title="尚未收到引导记录（未进入该分区 GRUB）",
-            advice=[
-                "若尚未拿去装机，属于正常初始状态；若开机进不去，说明卡在 BIOS/UEFI 阶段：",
-                "① 普通 / 兆芯 x86 电脑请在启动菜单选 Partition 2（VTOYEFI），不要选 Partition 1（数据区）或非 x86 的末尾独立分区；",
-                "② 若选 Partition 2 出现蓝屏「Verification failed: (0x1A) Security Violation」，请录入 VTOYEFI/ENROLL_THIS_KEY_IN_MOKMANAGER.cer 证书，或在 BIOS 中关闭 Secure Boot（安全启动）；",
-                "③ 龙芯 3A5000+ (loongarch64) / 华为麒麟 (arm64) 请在对应真机手动选择该镜像所在的末尾独立 Partition 分区号，并确认已插机箱后置原生 USB 2.0 接口。",
-            ],
+            advice=advice,
         )
     return PartitionDiagRecord(
         part_index=part_index,

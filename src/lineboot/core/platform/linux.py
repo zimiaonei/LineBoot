@@ -249,6 +249,16 @@ def _is_vtoyefi_part(part: PartitionInfo) -> bool:
     )
 
 
+def _detect_partition_fstype(pdev: str, known_fs: str = "") -> str:
+    fs = (known_fs or "").strip()
+    if fs:
+        return fs
+    try:
+        return _run_cmd(["blkid", "-s", "TYPE", "-o", "value", pdev]).strip()
+    except Exception:
+        return ""
+
+
 class LinuxDiskBackend(DiskBackend):
     """Cross-arch Linux backend (x86_64, aarch64, loongarch64, mips64el)."""
 
@@ -713,12 +723,26 @@ class LinuxDiskBackend(DiskBackend):
 
     def mount_partition(self, disk_id: str, part_index: int) -> Path:
         disk = self.get_disk_info(disk_id)
+        known_fs = ""
         for p in disk.partitions:
-            if p.index == part_index and p.mountpoint:
-                return Path(p.mountpoint)
+            if p.index == part_index:
+                if p.mountpoint:
+                    return Path(p.mountpoint)
+                known_fs = p.fs_type or ""
         pdev = _part_device_path(disk.device_path, part_index)
+        fs_low = _detect_partition_fstype(pdev, known_fs).lower()
         mnt = Path(tempfile.mkdtemp(prefix=f"lineboot_mnt_{disk_id}_p{part_index}_"))
-        _run_cmd(["mount", pdev, str(mnt)])
+        try:
+            if fs_low == "vfat" or fs_low.startswith("fat"):
+                try:
+                    _run_cmd(["mount", "-t", "vfat", "-o", "rw,utf8,shortname=mixed", pdev, str(mnt)])
+                except DiskOperationError:
+                    _run_cmd(["mount", pdev, str(mnt)])
+            else:
+                _run_cmd(["mount", pdev, str(mnt)])
+        except Exception:
+            shutil.rmtree(str(mnt), ignore_errors=True)
+            raise
         return mnt
 
     def unmount_partition(

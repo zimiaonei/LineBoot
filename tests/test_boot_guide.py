@@ -71,6 +71,8 @@ def test_build_boot_guide_from_plan_mixed_arches_and_split_iso(tmp_path: Path) -
     assert [r.is_bootable for r in guide.rows] == [False, True, True, True, False, True]
     assert guide.vtoyefi_arm64_disabled is True
     assert "BOOTAA64.EFI" in guide.rows[1].note
+    assert "龙芯桥接" in guide.rows[1].note
+    assert "昆仑 BIOS" in guide.rows[1].note
     assert "Partition 3" in guide.rows[5].note
     assert "切换" in guide.rows[5].note
     assert "Win11_24H2_x64.iso" in guide.ventoy_iso_names
@@ -119,6 +121,8 @@ def test_build_boot_guide_from_managed_disk_non_contiguous_slots(tmp_path: Path)
     assert [r.part_index for r in guide.rows] == real_indices
     assert guide.rows[0].is_bootable is False
     assert guide.rows[1].is_bootable is True
+    assert "龙芯桥接" in guide.rows[1].note
+    assert "昆仑 BIOS" in guide.rows[1].note
     assert guide.rows[2].is_bootable is True
     assert "Partition 4" in guide.rows[2].note
 

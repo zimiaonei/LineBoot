@@ -74,15 +74,17 @@ def test_cpio_newc_and_initrd_diag_overlay() -> None:
     for required_dir in (
         "scripts",
         "scripts/panic",
-        "lib/dracut/hooks/emergency",
         "usr/lib/dracut/hooks/emergency",
     ):
         assert required_dir in entries
         assert (entries[required_dir][1] & 0o170000) == 0o040000
 
+    # Usr-merge safety guard: never ship a top-level lib/ directory that breaks /lib -> usr/lib symlink
+    for forbidden in ("lib", "lib/dracut", "lib/dracut/hooks/emergency", "lib64", "bin", "sbin"):
+        assert forbidden not in entries
+
     for hook in (
         "scripts/panic/99lineboot_log",
-        "lib/dracut/hooks/emergency/99-lineboot-log.sh",
         "usr/lib/dracut/hooks/emergency/99-lineboot-log.sh",
     ):
         data, mode = entries[hook]
@@ -126,7 +128,7 @@ def test_install_tail_boot_logging_fat32_and_split_idempotent(tmp_path: Path) ->
     assert "err_kernel_failed" in text
     assert "err_initrd_failed" in text
     assert "kernel_handed_off" in text
-    assert "纯净原版引导" in text
+    assert "Original Boot" in text
 
     # Split boot stub mode
     stub_dir = tmp_path / "stub_esp"
@@ -143,7 +145,56 @@ def test_install_tail_boot_logging_fat32_and_split_idempotent(tmp_path: Path) ->
     stub_txt = (stub_dir / "EFI" / "BOOT" / "grub.cfg").read_text(encoding="utf-8")
     assert "err_iso_not_found" in stub_txt
     assert "iso_grub_loaded" in stub_txt
-    assert 'search --no-floppy --set=root --file "/casper/vmlinuz"' in stub_txt
+    assert 'search --no-floppy --set=lb_iso_root --file "/casper/vmlinuz"' in stub_txt
+    assert 'set lb_iso_root=""' in stub_txt
+    assert 'set root="$lb_iso_root"' in stub_txt
+
+
+def test_boot_diag_skips_save_env_when_efi_lacks_loadenv(tmp_path: Path) -> None:
+    # Case 1: standalone >=64 KiB PE without save_env and no loadenv.mod
+    esp1 = tmp_path / "esp_no_loadenv"
+    cfg1 = esp1 / "EFI" / "BOOT" / "grub.cfg"
+    cfg1.parent.mkdir(parents=True)
+    (esp1 / "EFI" / "BOOT" / "BOOTLOONGARCH64.EFI").write_bytes(b"MZ" + b"\x00" * 70000)
+    cfg1.write_text(
+        'menuentry "Alpine" {\n    linux /boot/vmlinuz-lts quiet\n    initrd /boot/initramfs-lts\n}\n',
+        encoding="utf-8",
+    )
+    env1 = install_tail_boot_logging(
+        esp1, "ALPINE-LA64-1", CpuArch.LOONGARCH64, TailWriteMode.FAT32_EXTRACT
+    )
+    parsed1 = parse_grubenv_bytes(env1.read_bytes())
+    assert parsed1["lb_save_env"] == "unsupported"
+    txt1 = cfg1.read_text(encoding="utf-8")
+    assert "insmod loadenv" not in txt1
+    non_comment_1 = "\n".join(
+        ln for ln in txt1.splitlines() if not ln.strip().startswith("#")
+    )
+    assert "save_env" not in non_comment_1
+    assert "Original Boot" in txt1
+    diag1 = diagnose_partition_record(3, "ALPINE-LA64-1", parsed1, {})
+    assert diag1.severity == "info"
+    assert any("save_env" in a for a in diag1.advice)
+
+    # Case 2: >=64 KiB PE with built-in save_env and no loadenv.mod
+    esp2 = tmp_path / "esp_builtin_saveenv"
+    cfg2 = esp2 / "EFI" / "BOOT" / "grub.cfg"
+    cfg2.parent.mkdir(parents=True)
+    (esp2 / "EFI" / "BOOT" / "BOOTLOONGARCH64.EFI").write_bytes(
+        b"MZ" + b"\x00" * 40000 + b"save_env" + b"\x00" * 40000
+    )
+    cfg2.write_text(
+        'menuentry "Kylin" {\n    linux /casper/vmlinuz quiet\n    initrd /casper/initrd.lz\n}\n',
+        encoding="utf-8",
+    )
+    env2 = install_tail_boot_logging(
+        esp2, "KYLIN-LA64-1", CpuArch.LOONGARCH64, TailWriteMode.FAT32_EXTRACT
+    )
+    parsed2 = parse_grubenv_bytes(env2.read_bytes())
+    assert parsed2["lb_save_env"] == "ok"
+    txt2 = cfg2.read_text(encoding="utf-8")
+    assert "insmod loadenv" not in txt2
+    assert "save_env -f $lb_env" in txt2
 
 
 def test_diagnose_partition_record_rules() -> None:

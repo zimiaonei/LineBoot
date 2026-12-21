@@ -21,7 +21,9 @@ from lineboot.core.fat32_tools import (
     make_unique_fat32_label,
     patch_grub_cfg_for_fat32,
     write_split_boot_stub_grub_cfg,
+    write_vtoyefi_bridge_grub_cfg,
 )
+from lineboot.core.fat_reader import StreamFatReader
 from lineboot.core.iso_inspector import (
     GPT_TYPE_BASIC_DATA,
     GPT_TYPE_ESP,
@@ -46,6 +48,255 @@ from lineboot.core.platform.base import DiskBackend, assert_safe_target_disk
 from lineboot.core.ventoy_provider import VentoyBundle
 
 _COPY_CHUNK = 8 * 1024 * 1024
+_VTOYEFI_HEADROOM_BYTES = 256 * 1024
+
+_VTOYEFI_RECLAIM_TIERS = (
+    (
+        "MIPS64",
+        (
+            "EFI/BOOT/BOOTMIPS.EFI",
+            "ventoy/ventoy_mips64.cpio",
+        ),
+        (
+            "grub/mips64el-efi",
+        ),
+    ),
+    (
+        "IA32",
+        (
+            "EFI/BOOT/BOOTIA32.EFI",
+            "EFI/BOOT/grubia32.efi",
+            "EFI/BOOT/grubia32_real.efi",
+            "EFI/BOOT/mmia32.efi",
+            "ventoy/ventoy_ia32.efi",
+            "ventoy/iso9660_ia32.efi",
+            "ventoy/udf_ia32.efi",
+            "ventoy/vtoyutil_ia32.efi",
+            "ventoy/wimboot.i386.efi.xz",
+            "tool/mount.exfat-fuse_i386",
+        ),
+        (
+            "grub/i386-efi",
+        ),
+    ),
+)
+
+
+def _find_rel_ci(root: Path, rel: str) -> Optional[Path]:
+    cur = Path(root)
+    for part in rel.replace("\\", "/").strip("/").split("/"):
+        if not part:
+            continue
+        if not cur.exists() or not cur.is_dir():
+            return None
+        low = part.lower()
+        nxt: Optional[Path] = None
+        for child in cur.iterdir():
+            if child.name.lower() == low:
+                nxt = child
+                break
+        if nxt is None:
+            return None
+        cur = nxt
+    return cur
+
+
+def _reclaim_vtoyefi_space(
+    vtoy_mnt: Path,
+    needed_bytes: int,
+    log_fn: Callable[[str], None],
+) -> int:
+    """Reclaim unused MIPS64/IA32 files on VTOYEFI only when free space is below needed_bytes."""
+    free_now = shutil.disk_usage(str(vtoy_mnt)).free
+    if free_now >= needed_bytes:
+        return free_now
+
+    for tier_name, rel_files, rel_dirs in _VTOYEFI_RECLAIM_TIERS:
+        free_now = shutil.disk_usage(str(vtoy_mnt)).free
+        if free_now >= needed_bytes:
+            break
+        removed = 0
+        for rel_f in rel_files:
+            target = _find_rel_ci(vtoy_mnt, rel_f)
+            if target is not None and target.is_file():
+                try:
+                    target.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        for rel_d in rel_dirs:
+            target_d = _find_rel_ci(vtoy_mnt, rel_d)
+            if target_d is not None and target_d.is_dir():
+                try:
+                    shutil.rmtree(str(target_d))
+                    removed += 1
+                except OSError:
+                    pass
+        free_now = shutil.disk_usage(str(vtoy_mnt)).free
+        if removed > 0:
+            log_fn(
+                f"VTOYEFI 空间不足，已按需清理未使用的 {tier_name} 引导资源 "
+                f"({removed} 项，当前可用 {free_now / (1024 * 1024):.2f} MiB)"
+            )
+    return shutil.disk_usage(str(vtoy_mnt)).free
+
+
+def _find_child_ci(parent: Path, name: str, want_dir: bool = False) -> Optional[Path]:
+    if not parent.exists() or not parent.is_dir():
+        return None
+    low = name.lower()
+    for child in parent.iterdir():
+        if child.name.lower() == low:
+            if want_dir and child.is_dir():
+                return child
+            if not want_dir and child.is_file():
+                return child
+    return None
+
+
+def _ensure_efi_boot_dir(mnt: Path) -> Path:
+    efi_dir = _find_child_ci(mnt, "EFI", want_dir=True)
+    if efi_dir is None:
+        efi_dir = mnt / "EFI"
+        efi_dir.mkdir(parents=True, exist_ok=True)
+    boot_dir = _find_child_ci(efi_dir, "BOOT", want_dir=True)
+    if boot_dir is None:
+        boot_dir = efi_dir / "BOOT"
+        boot_dir.mkdir(parents=True, exist_ok=True)
+    return boot_dir
+
+
+def _copy_if_distinct(src: Path, dst: Path) -> None:
+    try:
+        if dst.exists() and os.path.samefile(str(src), str(dst)):
+            return
+    except OSError:
+        pass
+    if src.resolve() == dst.resolve():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(str(src), str(dst))
+
+
+def _ensure_arch_efi_boot_files(mnt: Path, iso: IsoInfo, arch: CpuArch) -> Optional[Path]:
+    """Ensure removable EFI binary exists (plus dual LoongArch64 names) using ISO's original signed file."""
+    expected_map = {
+        CpuArch.LOONGARCH64: ("BOOTLOONGARCH64.EFI", "BOOTLOONGARCH.EFI"),
+        CpuArch.ARM64: ("BOOTAA64.EFI",),
+        CpuArch.X86_64: ("BOOTX64.EFI",),
+    }
+    expected_names = expected_map.get(arch, ())
+    efi_boot_dir = _find_child_ci(_find_child_ci(mnt, "EFI", want_dir=True) or mnt / "__none__", "BOOT", want_dir=True)
+    has_expected = False
+    if efi_boot_dir is not None and expected_names:
+        has_expected = any(
+            _find_child_ci(efi_boot_dir, name, want_dir=False) is not None for name in expected_names
+        )
+    elif efi_boot_dir is not None:
+        has_expected = any(
+            c.is_file() and c.name.lower().endswith(".efi") for c in efi_boot_dir.iterdir()
+        )
+
+    if iso.efi_in_eltorito or not has_expected:
+        extract_eltorito_efi(iso.path, mnt)
+
+    efi_boot_dir = _ensure_efi_boot_dir(mnt)
+    efi_root = efi_boot_dir.parent
+
+    if arch == CpuArch.LOONGARCH64:
+        src = _find_child_ci(efi_boot_dir, "BOOTLOONGARCH64.EFI", want_dir=False)
+        if src is None:
+            src = _find_child_ci(efi_boot_dir, "BOOTLOONGARCH.EFI", want_dir=False)
+        if src is None:
+            for item in efi_root.rglob("*"):
+                if item.is_file() and item.name.lower() == "grubloongarch64.efi":
+                    src = item
+                    break
+        if src is None:
+            return None
+        primary = efi_boot_dir / "BOOTLOONGARCH64.EFI"
+        legacy = efi_boot_dir / "BOOTLOONGARCH.EFI"
+        _copy_if_distinct(src, primary)
+        _copy_if_distinct(src, legacy)
+        return primary
+
+    if arch == CpuArch.ARM64:
+        target = efi_boot_dir / "BOOTAA64.EFI"
+        existing = _find_child_ci(efi_boot_dir, "BOOTAA64.EFI", want_dir=False)
+        if existing is None:
+            for item in efi_root.rglob("*"):
+                if item.is_file() and item.name.lower() == "grubaa64.efi":
+                    _copy_if_distinct(item, target)
+                    return target
+        return existing
+
+    if arch == CpuArch.X86_64:
+        target = efi_boot_dir / "BOOTX64.EFI"
+        existing = _find_child_ci(efi_boot_dir, "BOOTX64.EFI", want_dir=False)
+        if existing is None:
+            for item in efi_root.rglob("*"):
+                if item.is_file() and item.name.lower() == "grubx64.efi":
+                    _copy_if_distinct(item, target)
+                    return target
+        return existing
+
+    return None
+
+
+def _read_loongarch_bridge_payload(
+    backend: DiskBackend,
+    disk_id: str,
+    part_index: int,
+) -> Tuple[Optional[bytes], Optional[bytes], Optional[str]]:
+    """Read (boot_efi_bytes, companion_grub_efi_bytes, marker_filename) from first LoongArch64 ESP."""
+    def _from_stream() -> Tuple[Optional[bytes], Optional[bytes], Optional[str]]:
+        with backend.open_partition_raw_reader(disk_id, part_index) as raw_fp:
+            reader = StreamFatReader(raw_fp)
+            entries = reader.list_dir("EFI/BOOT")
+            efi_bytes: Optional[bytes] = None
+            comp_bytes: Optional[bytes] = None
+            marker_name: Optional[str] = None
+            by_low = {name.lower(): (name, sz) for name, is_d, _sc, sz in entries if not is_d}
+            for cand in ("bootloongarch64.efi", "bootloongarch.efi"):
+                if cand in by_low:
+                    efi_bytes = reader.read_path(f"EFI/BOOT/{by_low[cand][0]}")
+                    if efi_bytes:
+                        break
+            if "grubloongarch64.efi" in by_low:
+                comp_bytes = reader.read_path(f"EFI/BOOT/{by_low['grubloongarch64.efi'][0]}")
+            for low_name, (orig_name, _sz) in sorted(by_low.items()):
+                if low_name.startswith(".lb_marker_"):
+                    marker_name = orig_name
+                    break
+            return efi_bytes, comp_bytes, marker_name
+
+    try:
+        efi_b, comp_b, mk = _from_stream()
+        if efi_b is not None:
+            return efi_b, comp_b, mk
+    except Exception:
+        pass
+
+    mp = backend.mount_partition(disk_id, part_index)
+    try:
+        efi_dir = _find_child_ci(mp, "EFI", want_dir=True)
+        efi_boot = _find_child_ci(efi_dir, "BOOT", want_dir=True) if efi_dir is not None else None
+        if efi_boot is None:
+            return None, None, None
+        efi_src = _find_child_ci(efi_boot, "BOOTLOONGARCH64.EFI", want_dir=False)
+        if efi_src is None:
+            efi_src = _find_child_ci(efi_boot, "BOOTLOONGARCH.EFI", want_dir=False)
+        efi_bytes = efi_src.read_bytes() if efi_src is not None else None
+        comp_src = _find_child_ci(efi_boot, "grubloongarch64.efi", want_dir=False)
+        comp_bytes = comp_src.read_bytes() if comp_src is not None else None
+        marker_name = None
+        for item in sorted(efi_boot.iterdir(), key=lambda x: x.name.lower()):
+            if item.is_file() and item.name.lower().startswith(".lb_marker_"):
+                marker_name = item.name
+                break
+        return efi_bytes, comp_bytes, marker_name
+    finally:
+        backend.unmount_partition(disk_id, part_index, mp)
 
 
 def copy_file_verified(
@@ -119,8 +370,7 @@ def write_planned_tail_partition(
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
             )
-            if iso.efi_in_eltorito or not (mnt / "EFI" / "BOOT").exists():
-                extract_eltorito_efi(iso.path, mnt)
+            _ensure_arch_efi_boot_files(mnt, iso, part_plan.arch)
             patch_grub_cfg_for_fat32(mnt, iso.volume_label, fat_lbl, volume_uuid=vol_uuid)
             if enable_boot_logging:
                 install_tail_boot_logging(
@@ -150,16 +400,17 @@ def write_planned_tail_partition(
             extract_iso_to_dir(
                 iso.path,
                 mnt,
-                only_prefixes=["EFI", "efi"],
+                only_prefixes=["EFI", "efi", "boot/grub", "BOOT/GRUB"],
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
             )
-            if iso.efi_in_eltorito or not (mnt / "EFI" / "BOOT").exists():
-                extract_eltorito_efi(iso.path, mnt)
+            _ensure_arch_efi_boot_files(mnt, iso, part_plan.arch)
             write_split_boot_stub_grub_cfg(
                 mnt,
                 iso.volume_label,
                 fallback_kernel_path=iso.kernel_hint_path,
+                enable_save_env=False,
+                has_loadenv_mod=False,
             )
             if enable_boot_logging:
                 install_tail_boot_logging(
@@ -191,6 +442,166 @@ def write_planned_tail_partition(
         return created, None
 
     raise ValueError(f"未知的独立分区角色: {part_plan.role}")
+
+
+_VTOYEFI_BRIDGE_MARKER = "# Generated by LineBoot: bridge VTOYEFI"
+
+
+def install_vtoyefi_loongarch_bridge(
+    backend: DiskBackend,
+    disk_id: str,
+    first_la_part_index: int,
+    fallback_token: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """Install original signed LoongArch64 EFI + bridge grub.cfg onto VTOYEFI (Part 2) atomically."""
+    def _log(msg: str) -> None:
+        if log_cb is not None:
+            log_cb(msg)
+
+    try:
+        efi_bytes, comp_bytes, marker_name = _read_loongarch_bridge_payload(
+            backend, disk_id, first_la_part_index
+        )
+        if not efi_bytes:
+            return False
+        vtoy_mnt = backend.mount_partition(disk_id, 2)
+        try:
+            efi_boot_dir = _ensure_efi_boot_dir(vtoy_mnt)
+            if comp_bytes:
+                candidate_plans: List[List[Tuple[str, bytes]]] = [
+                    [
+                        ("BOOTLOONGARCH64.EFI", efi_bytes),
+                        ("BOOTLOONGARCH.EFI", efi_bytes),
+                        ("grubloongarch64.efi", comp_bytes),
+                    ],
+                    [
+                        ("BOOTLOONGARCH64.EFI", efi_bytes),
+                        ("grubloongarch64.efi", comp_bytes),
+                    ],
+                ]
+            else:
+                candidate_plans = [
+                    [
+                        ("BOOTLOONGARCH64.EFI", efi_bytes),
+                        ("BOOTLOONGARCH.EFI", efi_bytes),
+                    ],
+                    [
+                        ("BOOTLOONGARCH64.EFI", efi_bytes),
+                    ],
+                ]
+
+            def _plan_needed_free(plan: List[Tuple[str, bytes]]) -> int:
+                total_write = sum(len(blob) for _name, blob in plan)
+                reusable = 0
+                for name, _blob in plan:
+                    existing = _find_child_ci(efi_boot_dir, name, want_dir=False)
+                    if existing is not None:
+                        try:
+                            reusable += existing.stat().st_size
+                        except OSError:
+                            pass
+                return max(0, total_write + _VTOYEFI_HEADROOM_BYTES - reusable)
+
+            top_needed = _plan_needed_free(candidate_plans[0])
+            free_bytes = shutil.disk_usage(str(vtoy_mnt)).free
+            if free_bytes < top_needed:
+                free_bytes = _reclaim_vtoyefi_space(
+                    vtoy_mnt,
+                    top_needed,
+                    lambda m: _log(f"[{disk_id}] {m}"),
+                )
+
+            chosen_plan: Optional[List[Tuple[str, bytes]]] = None
+            for plan in candidate_plans:
+                if free_bytes >= _plan_needed_free(plan):
+                    chosen_plan = plan
+                    break
+
+            if chosen_plan is None:
+                min_req = _plan_needed_free(candidate_plans[-1])
+                _log(
+                    f"[{disk_id}] VTOYEFI 剩余空间不足 "
+                    f"({free_bytes / (1024 * 1024):.2f} MiB < 所需 {min_req / (1024 * 1024):.2f} MiB)，"
+                    "已放弃写入龙芯引导桥接以避免残留孤立 shim"
+                )
+                return False
+
+            written_paths: List[Path] = []
+            bridge_cfgs: List[Path] = []
+            try:
+                for target_name, blob in chosen_plan:
+                    target = efi_boot_dir / target_name
+                    existing = _find_child_ci(efi_boot_dir, target_name, want_dir=False)
+                    if existing is not None and existing != target:
+                        existing.unlink()
+                    written_paths.append(target)
+                    target.write_bytes(blob)
+                bridge_cfgs = write_vtoyefi_bridge_grub_cfg(
+                    vtoy_mnt,
+                    marker_filename=marker_name,
+                    fallback_token=fallback_token,
+                )
+            except Exception:
+                for p in bridge_cfgs + written_paths:
+                    try:
+                        if p.exists():
+                            p.unlink()
+                    except OSError:
+                        pass
+                raise
+
+            _log(f"[{disk_id}] 已向 VTOYEFI 写入龙芯引导桥接 (兼容仅扫描首个 ESP 的昆仑 BIOS)")
+            return True
+        finally:
+            backend.unmount_partition(disk_id, 2, vtoy_mnt)
+    except Exception as exc:
+        _log(f"[{disk_id}] 警告: VTOYEFI 龙芯引导桥接跳过 ({exc})")
+        return False
+
+
+def remove_vtoyefi_loongarch_bridge(
+    backend: DiskBackend,
+    disk_id: str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """Remove LineBoot-installed LoongArch64 bridge files from VTOYEFI (Part 2) safely."""
+    def _log(msg: str) -> None:
+        if log_cb is not None:
+            log_cb(msg)
+
+    try:
+        vtoy_mnt = backend.mount_partition(disk_id, 2)
+        try:
+            removed = 0
+            for rel_efi in (
+                "EFI/BOOT/BOOTLOONGARCH64.EFI",
+                "EFI/BOOT/BOOTLOONGARCH.EFI",
+                "EFI/BOOT/grubloongarch64.efi",
+            ):
+                target = _find_rel_ci(vtoy_mnt, rel_efi)
+                if target is not None and target.is_file():
+                    target.unlink()
+                    removed += 1
+            for rel_cfg in ("EFI/BOOT/grub.cfg", "boot/grub/grub.cfg"):
+                target_cfg = _find_rel_ci(vtoy_mnt, rel_cfg)
+                if target_cfg is not None and target_cfg.is_file():
+                    try:
+                        txt = target_cfg.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if _VTOYEFI_BRIDGE_MARKER in txt:
+                        target_cfg.unlink()
+                        removed += 1
+            if removed > 0:
+                _log(f"[{disk_id}] 已清理 VTOYEFI 中的龙芯引导桥接 ({removed} 项)")
+                return True
+            return False
+        finally:
+            backend.unmount_partition(disk_id, 2, vtoy_mnt)
+    except Exception as exc:
+        _log(f"[{disk_id}] 警告: 清理 VTOYEFI 龙芯引导桥接跳过 ({exc})")
+        return False
 
 
 class MixFlashEngine:
@@ -231,6 +642,21 @@ class MixFlashEngine:
     def _log(self, log_cb: Optional[Callable[[str], None]], msg: str) -> None:
         if log_cb is not None:
             log_cb(msg)
+
+    def _install_vtoyefi_loongarch_bridge(
+        self,
+        disk_id: str,
+        first_la_part_index: int,
+        fallback_token: Optional[str],
+        log_cb: Optional[Callable[[str], None]],
+    ) -> bool:
+        return install_vtoyefi_loongarch_bridge(
+            self.backend,
+            disk_id,
+            first_la_part_index,
+            fallback_token=fallback_token,
+            log_cb=log_cb,
+        )
 
     def _run_backups(
         self,
@@ -393,6 +819,11 @@ class MixFlashEngine:
                 finally:
                     self.backend.unmount_partition(disk_id, first_idx, mnt)
                 self._log(log_cb, f"[{disk_id}] 已向首个 {arch.display_label} 引导区注入 {len(peers)} 个跳转菜单项")
+
+            # 4.5. Bridge LoongArch64 signed EFI onto VTOYEFI (Part 2) for first-ESP-only Kunlun BIOS
+            if CpuArch.LOONGARCH64 in boot_entries_by_arch:
+                la_first_idx, _la_name, la_tok, _la_efi_rel = boot_entries_by_arch[CpuArch.LOONGARCH64][0]
+                self._install_vtoyefi_loongarch_bridge(disk_id, la_first_idx, la_tok, log_cb)
 
             # 5. Seed Ventoy log dir & copy Ventoy main-zone ISOs
             if plan.ventoy_images or enable_boot_logging:

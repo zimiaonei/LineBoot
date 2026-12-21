@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 PACKAGE = "lineboot"
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 ARCH = "all"
 
 

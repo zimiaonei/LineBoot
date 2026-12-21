@@ -11,7 +11,12 @@ from lineboot.core.fat32_tools import (
     remove_same_arch_chainload_entries,
 )
 from lineboot.core.fat_reader import StreamFatReader
-from lineboot.core.flash_engine import copy_file_verified, write_planned_tail_partition
+from lineboot.core.flash_engine import (
+    copy_file_verified,
+    install_vtoyefi_loongarch_bridge,
+    remove_vtoyefi_loongarch_bridge,
+    write_planned_tail_partition,
+)
 from lineboot.core.iso_inspector import GPT_TYPE_ESP, GPT_TYPE_LINUX_FS
 from lineboot.core.models import (
     CpuArch,
@@ -572,6 +577,18 @@ def sync_tail_boot_state(
         if log_cb is not None:
             state_txt = "隐藏" if want_disabled else "恢复"
             log_cb(f"[{disk_id}] 已自动{state_txt} VTOYEFI/EFI/BOOT/BOOTAA64.EFI")
+
+    la_group = groups.get(CpuArch.LOONGARCH64, [])
+    if la_group and la_group[0].boot_part_index is not None:
+        install_vtoyefi_loongarch_bridge(
+            backend,
+            disk_id,
+            la_group[0].boot_part_index,
+            fallback_token=la_group[0].volume_token,
+            log_cb=log_cb,
+        )
+    else:
+        remove_vtoyefi_loongarch_bridge(backend, disk_id, log_cb=log_cb)
 
 
 class IncrementalUsbManager:

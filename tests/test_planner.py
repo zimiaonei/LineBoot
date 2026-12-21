@@ -142,8 +142,10 @@ def test_patch_grub_cfg_for_fat32_and_split_stub(tmp_path: Path) -> None:
     assert (stub / "EFI" / "BOOT" / "grub.cfg") in written
     assert (stub / "boot" / "grub" / "grub.cfg") in written
     content = (stub / "EFI" / "BOOT" / "grub.cfg").read_text(encoding="utf-8")
-    assert 'search --no-floppy --set=root --label "Kylin-Desktop-V10-SP1-LA64"' in content
-    assert 'search --no-floppy --set=root --file "/casper/vmlinuz"' in content
+    assert 'set lb_iso_root=""' in content
+    assert 'search --no-floppy --set=lb_iso_root --label "Kylin-Desktop-V10-SP1-LA64"' in content
+    assert 'search --no-floppy --set=lb_iso_root --file "/casper/vmlinuz"' in content
+    assert 'set root="$lb_iso_root"' in content
 
 
 def test_sanitize_and_unique_fat32_labels_preserve_sequence() -> None:

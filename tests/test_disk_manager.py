@@ -108,7 +108,7 @@ def test_ntfs_shrink_add_tail_split_delete_reuse_reclaim_and_clone(tmp_path: Pat
     assert first_la.boot_part_index is not None
     la_mnt = backend.mount_partition("usb1", first_la.boot_part_index)
     grub_txt = (la_mnt / "EFI" / "BOOT" / "grub.cfg").read_text(encoding="utf-8")
-    assert "[LineBoot] 切换到:" in grub_txt
+    assert "[LineBoot] Switch to:" in grub_txt
     assert "BOOTLOONGARCH64.EFI" in grub_txt
     backend.unmount_partition("usb1", first_la.boot_part_index, la_mnt)
 
@@ -182,7 +182,7 @@ def test_ntfs_shrink_add_tail_split_delete_reuse_reclaim_and_clone(tmp_path: Pat
     assert "BEGIN LINEBOOT CHAINLOAD" not in last_grub
     backend.unmount_partition("usb1", la_last.boot_part_index, la_last_mnt)
 
-    # 8. Master clone cleanly clones the incrementally-modified disk
+    # 8. Master clone cleanly clones the incrementally-modified disk (including VTOYEFI LA64 bridge)
     backend.add_virtual_usb("clone_dst", "Clone 64G", 64 * (1024 ** 3))
     summary = inspect_master_disk(backend, "usb1")
     assert len(summary.tail_partitions) >= 1
@@ -192,6 +192,31 @@ def test_ntfs_shrink_add_tail_split_delete_reuse_reclaim_and_clone(tmp_path: Pat
         backup_decision=BackupDecision(mode="none"),
     )
     assert clone_res["clone_dst"].status == TaskStatus.DONE
+    clone_p2 = backend.mount_partition("clone_dst", 2)
+    assert (clone_p2 / "EFI" / "BOOT" / "BOOTLOONGARCH64.EFI").exists()
+    assert (clone_p2 / "EFI" / "BOOT" / "grub.cfg").exists()
+    assert (clone_p2 / "boot" / "grub" / "grub.cfg").exists()
+    backend.unmount_partition("clone_dst", 2, clone_p2)
+
+    # 9. Deleting ALL LoongArch64 tail items removes VTOYEFI bridge; re-adding restores it
+    assert mgr.delete_tail_item("usb1", la_last.item_id).status == TaskStatus.DONE
+    p2_cleared = backend.mount_partition("usb1", 2)
+    assert not (p2_cleared / "EFI" / "BOOT" / "BOOTLOONGARCH64.EFI").exists()
+    assert not (p2_cleared / "EFI" / "BOOT" / "BOOTLOONGARCH.EFI").exists()
+    assert not (p2_cleared / "EFI" / "BOOT" / "grub.cfg").exists()
+    assert not (p2_cleared / "boot" / "grub" / "grub.cfg").exists()
+    assert (p2_cleared / "EFI" / "BOOT" / "BOOTX64.EFI").exists()
+    backend.unmount_partition("usb1", 2, p2_cleared)
+
+    la_readd = inspect_image(
+        make_kylin_loongarch_iso(tmp_path / "Kylin-LA64-Readd.iso", volume_id="Kylin-LA64-RE")
+    )
+    assert mgr.add_images("usb1", [la_readd]).status == TaskStatus.DONE
+    p2_rebuilt = backend.mount_partition("usb1", 2)
+    assert (p2_rebuilt / "EFI" / "BOOT" / "BOOTLOONGARCH64.EFI").exists()
+    assert (p2_rebuilt / "EFI" / "BOOT" / "grub.cfg").exists()
+    assert "KYLIN-LA64" in (p2_rebuilt / "EFI" / "BOOT" / "grub.cfg").read_text(encoding="utf-8")
+    backend.unmount_partition("usb1", 2, p2_rebuilt)
 
 
 def test_partial_shrink_combines_adjacent_gap(tmp_path: Path) -> None:

@@ -126,6 +126,8 @@ def build_boot_guide_from_plan(
     p2_note = "装 Windows / 普通 Linux / 兆芯 x86 一律选 Partition 2"
     if plan.should_disable_vtoyefi_arm64:
         p2_note += "；已隐藏 BOOTAA64.EFI 防抢华为引导"
+    if any(p.arch == CpuArch.LOONGARCH64 for p in plan.tail_partitions):
+        p2_note += "；已写入龙芯桥接（昆仑 BIOS 仅显示单个 U 盘项时可直接进入）"
     rows.append(
         BootPartitionGuideRow(
             part_index=2,
@@ -220,6 +222,8 @@ def build_boot_guide_from_managed_disk(info: ManagedDiskInfo) -> UsbBootGuide:
     p2_note = f"装 Windows / 普通 Linux / 兆芯 x86 一律选 Partition {p2_idx}"
     if info.vtoyefi_arm64_disabled:
         p2_note += "；已隐藏 BOOTAA64.EFI 防抢华为引导"
+    if any(it.arch == CpuArch.LOONGARCH64 for it in info.tail_items):
+        p2_note += "；已写入龙芯桥接（昆仑 BIOS 仅显示单个 U 盘项时可直接进入）"
     rows.append(
         BootPartitionGuideRow(
             part_index=p2_idx,
@@ -357,6 +361,8 @@ def build_boot_guide_from_master_summary(summary: MasterDiskSummary) -> UsbBootG
     p2_note = f"装 Windows / 普通 Linux / 兆芯 x86 一律选 Partition {p2_idx}"
     if summary.vtoyefi_arm64_disabled:
         p2_note += "；已隐藏 BOOTAA64.EFI 防抢华为引导"
+    if any(_guess_arch_from_name(p.name) == CpuArch.LOONGARCH64 for p in summary.tail_partitions):
+        p2_note += "；已写入龙芯桥接（昆仑 BIOS 仅显示单个 U 盘项时可直接进入）"
     rows.append(
         BootPartitionGuideRow(
             part_index=p2_idx,

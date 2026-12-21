@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from pathlib import Path
@@ -153,6 +154,58 @@ class MasterCloneEngine:
         self._log(log_cb, f"[{disk_id}] 已重建 {len(created_tail)} 个末尾独立分区")
         return created_tail
 
+    def _clone_vtoyefi_fanout(
+        self,
+        master_disk_id: str,
+        vtoy_part_index: int,
+        active_ids: List[str],
+        results: Dict[str, TaskResult],
+        receipts: Dict[str, BackupReceipt],
+        log_cb: Optional[Callable[[str], None]],
+    ) -> None:
+        """Clone Master Part 2 (VTOYEFI) verbatim to targets (preserving Kunlun LA64 bridge & ARM64 shield)."""
+        if not active_ids:
+            return
+        vtoy_blob = b""
+        try:
+            with self.backend.open_partition_raw_reader(master_disk_id, vtoy_part_index) as reader:
+                vtoy_blob = reader.read(VTOYEFI_BYTES)
+        except Exception as exc:
+            self._log(log_cb, f"读取母盘 VTOYEFI 原始扇区提示: {exc}")
+
+        if len(vtoy_blob) == VTOYEFI_BYTES and vtoy_blob[510:512] == b"\x55\xAA":
+            for tid in list(active_ids):
+                try:
+                    with self.backend.open_partition_raw_writer(tid, vtoy_part_index) as writer:
+                        writer.write(vtoy_blob)
+                    self._log(
+                        log_cb,
+                        f"[{tid}] 已同步母盘 VTOYEFI 引导区 (含龙芯桥接与防抢引导状态)",
+                    )
+                except Exception as exc:
+                    self._log(log_cb, f"[{tid}] 同步 VTOYEFI 引导区失败: {exc}")
+                    self._emit(None, tid, TaskStatus.FAILED, 0.0, str(exc))
+                    results[tid] = TaskResult(
+                        tid, TaskStatus.FAILED, str(exc), backup_receipt=receipts.get(tid), error=str(exc)
+                    )
+                    if tid in active_ids:
+                        active_ids.remove(tid)
+
+        if hasattr(self.backend, "_get_state"):
+            try:
+                m_state = self.backend._get_state(master_disk_id)  # type: ignore[attr-defined]
+                m_ps = self.backend._get_part(m_state, vtoy_part_index)  # type: ignore[attr-defined]
+                if m_ps.mount_dir.exists():
+                    for tid in list(active_ids):
+                        t_state = self.backend._get_state(tid)  # type: ignore[attr-defined]
+                        t_ps = self.backend._get_part(t_state, vtoy_part_index)  # type: ignore[attr-defined]
+                        if t_ps.mount_dir.exists():
+                            shutil.rmtree(str(t_ps.mount_dir))
+                        shutil.copytree(str(m_ps.mount_dir), str(t_ps.mount_dir))
+                        t_state.vtoyefi_arm64_disabled = m_state.vtoyefi_arm64_disabled
+            except Exception as exc:
+                self._log(log_cb, f"模拟 VTOYEFI 目录同步提示: {exc}")
+
     def _copy_mock_dir_tree_fanout(
         self,
         master_id: str,
@@ -255,6 +308,18 @@ class MasterCloneEngine:
                     self._emit(progress_cb, tid, TaskStatus.FAILED, 0.0, msg)
                     results[tid] = TaskResult(tid, TaskStatus.FAILED, msg, backup_receipt=receipts.get(tid), error=msg)
         active_ids = [tid for tid in active_ids if tid in target_tail_maps]
+        if not active_ids:
+            return results
+
+        # 2.5. Clone Master VTOYEFI (Part 2) verbatim (bridge + ARM64 shield state)
+        self._clone_vtoyefi_fanout(
+            master_disk_id,
+            summary.vtoyefi_part_index,
+            active_ids,
+            results,
+            receipts,
+            log_cb,
+        )
         if not active_ids:
             return results
 

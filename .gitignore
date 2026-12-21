@@ -12,6 +12,8 @@ __pycache__/
 # Build & packaging outputs
 build/
 dist/
+LineBoot-v*/
+LineBoot-v*.zip
 
 # Offline vendor binaries
 vendor/ventoy/
