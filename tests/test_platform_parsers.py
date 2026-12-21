@@ -51,7 +51,9 @@ def test_assert_safe_target_disk_guards() -> None:
 
 
 def test_win32_partition_struct_size() -> None:
-    assert ctypes.sizeof(PARTITION_INFORMATION_EX) == 144
+    # c_wchar is 2 bytes (UTF-16) on Windows and 4 bytes (UTF-32) on Linux; Name is 36 wchars.
+    expected = 144 if ctypes.sizeof(ctypes.c_wchar) == 2 else 232
+    assert ctypes.sizeof(PARTITION_INFORMATION_EX) == expected
 
 
 def test_parse_windows_disks_json_filters_system_and_sata() -> None:
